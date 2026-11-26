@@ -1,0 +1,1 @@
+# maxidi-smart-store
