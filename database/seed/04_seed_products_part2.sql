@@ -290,7 +290,16 @@ INSERT INTO products (plu, dispo_code, name, uom, qty_per_uom, retail_unit, is_w
 -- DISPO 19: 4 days lead time
 ('240007', '19', 'Chuối già giống Nam Mỹ', 'RO 12GOI', 12.00, 'gói', FALSE, 18000, 24000),
 ('240060', '19', 'Bơ Booth', 'RO', 10.00, 'kg', TRUE, 42000, 55000)
-ON CONFLICT (plu) DO NOTHING;
+ON CONFLICT (plu) DO UPDATE SET
+    dispo_code = EXCLUDED.dispo_code,
+    name = EXCLUDED.name,
+    uom = EXCLUDED.uom,
+    qty_per_uom = EXCLUDED.qty_per_uom,
+    retail_unit = EXCLUDED.retail_unit,
+    is_weighted = EXCLUDED.is_weighted,
+    cost_price = EXCLUDED.cost_price,
+    selling_price = EXCLUDED.selling_price,
+    updated_at = NOW();
 
 -- Backfill barcode nội bộ + tồn kệ Min/Max cho cả MS001 và MS002
 INSERT INTO product_barcodes (product_id, barcode, is_primary)
