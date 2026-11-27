@@ -1,0 +1,564 @@
+import { randomUUID } from "node:crypto";
+import { Router } from "express";
+import { z } from "zod";
+import type { Database } from "./db";
+import { inTransaction } from "./db";
+import { requireMS } from "./auth";
+import { HttpError } from "./errors";
+import { calculateForecast, calculateWeightedEan, createSale, receiveWarehouseOrder } from "./services";
+import { dateSchema, parse, uuidSchema } from "./validation";
+
+const saleSchema = z.object({
+  payment_method: z.enum(["CASH", "VIETQR"]),
+  items: z.array(z.object({
+    product_id: uuidSchema,
+    qty: z.number().finite().positive().max(1_000_000),
+    scan_mode: z.enum(["BARCODE", "HID_SCANNER", "PLU", "WEIGHT_TAG", "CV_CAMERA"]),
+  })).min(1).max(100),
+});
+
+const shelfUpdateSchema = z.object({
+  min_qty: z.number().finite().nonnegative().optional(),
+  max_qty: z.number().finite().positive().optional(),
+  current_qty: z.number().finite().nonnegative().optional(),
+  shelf_location: z.string().trim().max(50).nullable().optional(),
+}).refine((value) => Object.keys(value).length > 0, "Provide at least one field");
+
+const forecastSchema = z.object({
+  product_ids: z.array(uuidSchema).max(500).optional(),
+});
+
+const warehouseOrderSchema = z.object({
+  note: z.string().trim().max(4000).optional(),
+  items: z.array(z.object({
+    product_id: uuidSchema,
+    ordered_uom_qty: z.number().int().positive().max(1_000_000),
+  })).min(1).max(500),
+});
+
+const receiptSchema = z.object({
+  note: z.string().trim().max(4000).optional(),
+  evidence_image_url: z.string().url().max(4000).optional(),
+  items: z.array(z.object({
+    product_id: uuidSchema,
+    received_qty: z.number().finite().nonnegative(),
+    damaged_qty: z.number().finite().nonnegative().default(0),
+    note: z.string().trim().max(2000).optional(),
+  })).min(1).max(500),
+});
+
+const shelfAuditSchema = z.object({
+  product_id: uuidSchema,
+  counted_qty: z.number().finite().nonnegative(),
+  confidence: z.number().finite().min(0).max(1).nullable().optional(),
+  method: z.enum(["CV_CAMERA", "BARCODE", "MANUAL"]).default("MANUAL"),
+  image_url: z.string().max(3_000_000).refine(
+    (value) => value.startsWith("data:image/")
+      ? /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
+      : z.string().url().safeParse(value).success,
+    "Expected an image URL or base64 image data URI",
+  ).nullable().optional(),
+  detected_boxes_json: z.unknown().optional(),
+  model_id: uuidSchema.nullable().optional(),
+  sync_inventory: z.boolean().default(false),
+});
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function parseDateFilters(request: { query: Record<string, unknown> }) {
+  const from = optionalString(request.query.from);
+  const to = optionalString(request.query.to);
+  if (from) parse(dateSchema, from);
+  if (to) parse(dateSchema, to);
+  return { from, to };
+}
+
+export function createMSRouter(database: Database) {
+  const router = Router();
+  router.use(requireMS);
+
+  router.get("/products/lookup", async (request, response) => {
+    const code = optionalString(request.query.code)?.trim();
+    if (!code || code.length > 64) throw new HttpError(400, "A product code is required", "VALIDATION_ERROR");
+    const weighted = calculateWeightedEan(code);
+    const lookupCode = weighted?.plu ?? code;
+    const result = await database.query(
+      `SELECT product.id, product.plu, product.name, product.dispo_code,
+              product.uom, product.qty_per_uom, product.retail_unit, product.is_weighted,
+              product.selling_price, barcode.barcode, stock.current_qty, stock.min_qty, stock.max_qty
+       FROM products AS product
+       LEFT JOIN product_barcodes AS barcode
+         ON barcode.product_id = product.id AND barcode.barcode = $1
+       LEFT JOIN store_shelf_inventory AS stock
+         ON stock.product_id = product.id AND stock.store_id = $2
+       WHERE product.is_active = TRUE
+         AND (barcode.id IS NOT NULL OR product.plu = $3)
+       LIMIT 1`,
+      [code, request.principal!.storeId, lookupCode],
+    );
+    const product = result.rows[0];
+    if (!product) throw new HttpError(404, "Product not found", "NOT_FOUND");
+    response.json({
+      ...product,
+      scanned_code: code,
+      weighed_qty: weighted?.qty ?? null,
+      ...(weighted ? { scan_mode: "WEIGHT_TAG" } : {}),
+    });
+  });
+
+  router.get("/products", async (request, response) => {
+    const search = optionalString(request.query.search)?.trim();
+    const dispoCode = optionalString(request.query.dispo_code);
+    const result = await database.query(
+      `SELECT product.id, product.plu, product.name, product.dispo_code,
+              product.uom, product.qty_per_uom, product.retail_unit, product.is_weighted,
+              product.selling_price, stock.current_qty, stock.min_qty, stock.max_qty,
+              stock.shelf_location, status.fill_percent AS fill_percentage,
+              status.status_color, status.in_transit_qty, status.suggested_uom_qty
+       FROM products AS product
+       LEFT JOIN store_shelf_inventory AS stock
+         ON stock.product_id = product.id AND stock.store_id = $1
+       LEFT JOIN v_store_shelf_status AS status
+         ON status.product_id = product.id AND status.store_id = $1
+       WHERE product.is_active = TRUE
+         AND ($2::TEXT IS NULL OR product.dispo_code = $2)
+         AND ($3::TEXT IS NULL OR product.plu ILIKE '%' || $3 || '%'
+              OR product.name ILIKE '%' || $3 || '%')
+       ORDER BY product.name LIMIT 500`,
+      [request.principal!.storeId, dispoCode ?? null, search || null],
+    );
+    response.json(result.rows);
+  });
+
+  router.post("/sales", async (request, response) => {
+    const body = parse(saleSchema, request.body);
+    const sale = await createSale(database, {
+      storeId: request.principal!.storeId!,
+      userId: request.principal!.id,
+      paymentMethod: body.payment_method,
+      items: body.items.map((item) => ({
+        productId: item.product_id,
+        qty: item.qty,
+        scanMode: item.scan_mode,
+      })),
+    });
+    response.status(201).json(sale);
+  });
+
+  router.get("/sales", async (request, response) => {
+    const { from, to } = parseDateFilters(request);
+    const result = await database.query(
+      `SELECT order_row.id, order_row.order_code, order_row.total_amount,
+              order_row.payment_method, order_row.created_at,
+              json_agg(json_build_object(
+                'product_id', product.id, 'plu', product.plu, 'name', product.name,
+                'qty_sold', item.qty_sold, 'unit_price', item.unit_price,
+                'line_total', item.line_total, 'scan_mode', item.scan_mode
+              ) ORDER BY product.name) AS items
+       FROM sales_orders AS order_row
+       JOIN sales_order_items AS item ON item.order_id = order_row.id
+       JOIN products AS product ON product.id = item.product_id
+       WHERE order_row.store_id = $1
+         AND ($2::DATE IS NULL OR order_row.created_at >= $2::DATE)
+         AND ($3::DATE IS NULL OR order_row.created_at < $3::DATE + INTERVAL '1 day')
+       GROUP BY order_row.id ORDER BY order_row.created_at DESC LIMIT 500`,
+      [request.principal!.storeId, from ?? null, to ?? null],
+    );
+    response.json(result.rows);
+  });
+
+  router.get("/revenue", async (request, response) => {
+    const { from, to } = parseDateFilters(request);
+    const result = await database.query(
+      `SELECT COALESCE(SUM(total_amount), 0)::NUMERIC(14,2) AS total_revenue,
+              COUNT(*)::INT AS order_count,
+              COALESCE(AVG(total_amount), 0)::NUMERIC(14,2) AS average_order_value
+       FROM sales_orders
+       WHERE store_id = $1
+         AND ($2::DATE IS NULL OR created_at >= $2::DATE)
+         AND ($3::DATE IS NULL OR created_at < $3::DATE + INTERVAL '1 day')`,
+      [request.principal!.storeId, from ?? null, to ?? null],
+    );
+    response.json(result.rows[0]);
+  });
+
+  router.get("/shelf", async (request, response) => {
+    const dispoCode = optionalString(request.query.dispo_code);
+    const color = optionalString(request.query.status_color)?.toUpperCase();
+    const search = optionalString(request.query.search)?.trim();
+    if (color && !["RED", "YELLOW", "GREEN"].includes(color)) {
+      throw new HttpError(400, "status_color must be RED, YELLOW, or GREEN", "VALIDATION_ERROR");
+    }
+    const result = await database.query(
+      `SELECT status.*, product.uom, product.qty_per_uom, product.dispo_code,
+              dispo.lead_time_days,
+              status.fill_percent AS fill_percentage
+       FROM v_store_shelf_status AS status
+       JOIN products AS product ON product.id = status.product_id
+       JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
+       WHERE status.store_id = $1
+         AND ($2::TEXT IS NULL OR product.dispo_code = $2)
+         AND ($3::TEXT IS NULL OR status.status_color = $3)
+         AND ($4::TEXT IS NULL OR product.plu ILIKE '%' || $4 || '%'
+              OR product.name ILIKE '%' || $4 || '%')
+       ORDER BY product.dispo_code, product.name`,
+      [request.principal!.storeId, dispoCode ?? null, color ?? null, search || null],
+    );
+    response.json(result.rows);
+  });
+
+  router.patch("/shelf/:productId", async (request, response) => {
+    const productId = parse(uuidSchema, request.params.productId);
+    const body = parse(shelfUpdateSchema, request.body);
+    const result = await inTransaction(database, async (client) => {
+      const current = await client.query<{
+        current_qty: string; min_qty: string; max_qty: string; shelf_location: string | null;
+      }>(
+        `SELECT current_qty, min_qty, max_qty, shelf_location
+         FROM store_shelf_inventory
+         WHERE store_id = $1 AND product_id = $2
+         FOR UPDATE`,
+        [request.principal!.storeId, productId],
+      );
+      const stock = current.rows[0];
+      if (!stock) throw new HttpError(404, "Shelf inventory not found", "NOT_FOUND");
+      const minQty = body.min_qty ?? Number(stock.min_qty);
+      const maxQty = body.max_qty ?? Number(stock.max_qty);
+      const currentQty = body.current_qty ?? Number(stock.current_qty);
+      if (minQty > maxQty) throw new HttpError(400, "min_qty cannot exceed max_qty", "VALIDATION_ERROR");
+      const updated = await client.query(
+        `UPDATE store_shelf_inventory SET min_qty = $3, max_qty = $4, current_qty = $5,
+           shelf_location = $6, updated_at = NOW()
+         WHERE store_id = $1 AND product_id = $2 RETURNING *`,
+        [
+          request.principal!.storeId,
+          productId,
+          minQty,
+          maxQty,
+          currentQty,
+          body.shelf_location === undefined ? stock.shelf_location : body.shelf_location,
+        ],
+      );
+      if (body.current_qty !== undefined && body.current_qty !== Number(stock.current_qty)) {
+        await client.query(
+          `INSERT INTO inventory_history
+             (store_id, product_id, change_type, qty_change, qty_after, note, created_by)
+           VALUES ($1, $2, 'ADJUSTMENT', $3, $4, 'Shelf quantity adjusted', $5)`,
+          [
+            request.principal!.storeId,
+            productId,
+            body.current_qty - Number(stock.current_qty),
+            body.current_qty,
+            request.principal!.id,
+          ],
+        );
+      }
+      return updated.rows[0];
+    });
+    response.json(result);
+  });
+
+  router.get("/inventory-history", async (request, response) => {
+    const productId = optionalString(request.query.product_id);
+    if (productId) parse(uuidSchema, productId);
+    const result = await database.query(
+      `SELECT history.*, product.plu, product.name AS product_name, account.username AS created_by_username
+       FROM inventory_history AS history
+       JOIN products AS product ON product.id = history.product_id
+       JOIN users AS account ON account.id = history.created_by
+       WHERE history.store_id = $1 AND ($2::UUID IS NULL OR history.product_id = $2)
+       ORDER BY history.created_at DESC LIMIT 1000`,
+      [request.principal!.storeId, productId ?? null],
+    );
+    response.json(result.rows);
+  });
+
+  router.post("/forecast", async (request, response) => {
+    const body = parse(forecastSchema, request.body ?? {});
+    const result = await database.query<{
+      store_id: string; product_id: string; plu: string; name: string;
+      current_qty: string; in_transit_qty: string; min_qty: string; max_qty: string;
+      qty_per_uom: string; lead_time_days: number; avg_daily_sales: string;
+    }>(
+      `SELECT stock.store_id, product.id AS product_id, product.plu, product.name,
+              stock.current_qty, stock.min_qty, stock.max_qty, product.qty_per_uom,
+              dispo.lead_time_days,
+              COALESCE(sales.qty_sold / 30.0, 0)::NUMERIC(10,2) AS avg_daily_sales,
+              COALESCE(transit.in_transit_qty, 0)::NUMERIC(12,2) AS in_transit_qty
+       FROM store_shelf_inventory AS stock
+       JOIN products AS product ON product.id = stock.product_id
+       JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
+       LEFT JOIN LATERAL (
+         SELECT SUM(item.qty_sold) AS qty_sold
+         FROM sales_order_items AS item
+         JOIN sales_orders AS order_row ON order_row.id = item.order_id
+         WHERE item.product_id = product.id AND order_row.store_id = stock.store_id
+           AND order_row.created_at >= NOW() - INTERVAL '30 days'
+       ) AS sales ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT SUM(GREATEST(wh_item.expected_retail_qty - wh_item.actual_received_retail_qty, 0)) AS in_transit_qty
+         FROM warehouse_orders AS wh_order
+         JOIN warehouse_order_items AS wh_item ON wh_item.wh_order_id = wh_order.id
+         WHERE wh_order.store_id = stock.store_id AND wh_item.product_id = product.id
+           AND wh_order.status IN ('SENT_TO_WH', 'IN_TRANSIT')
+       ) AS transit ON TRUE
+       WHERE stock.store_id = $1 AND product.is_active = TRUE
+         AND ($2::UUID[] IS NULL OR product.id = ANY($2::UUID[]))
+       ORDER BY product.dispo_code, product.name`,
+      [request.principal!.storeId, body.product_ids ?? null],
+    );
+    const forecasts = result.rows.map((row) => {
+      const values = {
+        currentQty: Number(row.current_qty),
+        inTransitQty: Number(row.in_transit_qty),
+        minQty: Number(row.min_qty),
+        maxQty: Number(row.max_qty),
+        avgDailySales: Number(row.avg_daily_sales),
+        leadTimeDays: row.lead_time_days,
+        qtyPerUom: Number(row.qty_per_uom),
+      };
+      const projectedQty = values.currentQty + values.inTransitQty
+        - values.avgDailySales * values.leadTimeDays;
+      const forecast = calculateForecast(values);
+      return {
+        ...row,
+        projected_qty_at_delivery: projectedQty,
+        suggested_uom_qty: forecast.suggestedUomQty,
+        status: forecast.suggestedUomQty > 0 ? "PENDING" : "DISMISSED",
+      };
+    });
+    const saved = await inTransaction(database, async (client) => {
+      const inserted = [];
+      for (const forecast of forecasts) {
+        const row = await client.query(
+          `INSERT INTO replenishment_forecasts
+             (store_id, product_id, avg_daily_sales, current_qty, in_transit_qty,
+              projected_qty_at_delivery, suggested_uom_qty, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           RETURNING *`,
+          [
+            forecast.store_id, forecast.product_id, forecast.avg_daily_sales,
+            forecast.current_qty, forecast.in_transit_qty, forecast.projected_qty_at_delivery,
+            forecast.suggested_uom_qty, forecast.status,
+          ],
+        );
+        inserted.push({ ...row.rows[0], plu: forecast.plu, product_name: forecast.name, lead_time_days: forecast.lead_time_days });
+      }
+      return inserted;
+    });
+    response.json(saved);
+  });
+
+  router.post("/warehouse-orders", async (request, response) => {
+    const body = parse(warehouseOrderSchema, request.body);
+    const productIds = [...new Set(body.items.map((item) => item.product_id))].sort();
+    if (productIds.length !== body.items.length) {
+      throw new HttpError(400, "Duplicate product lines are not allowed", "VALIDATION_ERROR");
+    }
+    const order = await inTransaction(database, async (client) => {
+      const products = await client.query<{
+        id: string; qty_per_uom: string; lead_time_days: number;
+      }>(
+        `SELECT product.id, product.qty_per_uom, dispo.lead_time_days
+         FROM products AS product
+         JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
+         WHERE product.id = ANY($1::UUID[]) AND product.is_active = TRUE
+         ORDER BY product.id`,
+        [productIds],
+      );
+      if (products.rowCount !== productIds.length) {
+        throw new HttpError(400, "One or more products are unavailable", "INVALID_ORDER");
+      }
+      const productById = new Map(products.rows.map((product) => [product.id, product]));
+      const leadTime = Math.max(...products.rows.map((product) => product.lead_time_days));
+      const poCode = `PO-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+      const created = await client.query(
+        `INSERT INTO warehouse_orders
+           (po_code, store_id, created_by, status, order_date, expected_delivery_date, note)
+         VALUES ($1, $2, $3, 'SENT_TO_WH', CURRENT_DATE, CURRENT_DATE + $4, $5)
+         RETURNING *`,
+        [poCode, request.principal!.storeId, request.principal!.id, leadTime, body.note ?? null],
+      );
+      const createdOrder = created.rows[0]!;
+      for (const item of body.items) {
+        const product = productById.get(item.product_id)!;
+        const retailQty = item.ordered_uom_qty * Number(product.qty_per_uom);
+        await client.query(
+          `INSERT INTO warehouse_order_items
+             (wh_order_id, product_id, ordered_uom_qty, qty_per_uom_snapshot,
+              expected_retail_qty, item_status)
+           VALUES ($1, $2, $3, $4, $5, 'PENDING')`,
+          [createdOrder.id, product.id, item.ordered_uom_qty, product.qty_per_uom, retailQty],
+        );
+      }
+      return createdOrder;
+    });
+    response.status(201).json(order);
+  });
+
+  router.get("/warehouse-orders", async (request, response) => {
+    const status = optionalString(request.query.status);
+    const result = await database.query(
+      `SELECT order_row.*, COUNT(item.id)::INT AS item_count,
+              SUM(item.expected_retail_qty)::NUMERIC(14,2) AS expected_retail_qty,
+              SUM(item.actual_received_retail_qty)::NUMERIC(14,2) AS actual_received_retail_qty
+       FROM warehouse_orders AS order_row
+       LEFT JOIN warehouse_order_items AS item ON item.wh_order_id = order_row.id
+       WHERE order_row.store_id = $1 AND ($2::TEXT IS NULL OR order_row.status = $2)
+       GROUP BY order_row.id ORDER BY order_row.order_date DESC, order_row.id DESC`,
+      [request.principal!.storeId, status ?? null],
+    );
+    response.json(result.rows);
+  });
+
+  router.get("/warehouse-orders/:orderId", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const order = await database.query(
+      `SELECT * FROM warehouse_orders WHERE id = $1 AND store_id = $2`,
+      [orderId, request.principal!.storeId],
+    );
+    if (!order.rows[0]) throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
+    const items = await database.query(
+      `SELECT line.*, product.plu, product.name AS product_name, product.uom
+       FROM warehouse_order_items AS line
+       JOIN products AS product ON product.id = line.product_id
+       WHERE line.wh_order_id = $1 ORDER BY product.plu`,
+      [orderId],
+    );
+    response.json({ ...order.rows[0], items: items.rows });
+  });
+
+  router.post("/warehouse-orders/:orderId/receive", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(receiptSchema, request.body);
+    const uniqueIds = new Set(body.items.map((item) => item.product_id));
+    if (uniqueIds.size !== body.items.length) {
+      throw new HttpError(400, "Duplicate receipt lines are not allowed", "VALIDATION_ERROR");
+    }
+    const receipt = await receiveWarehouseOrder(database, {
+      orderId,
+      storeId: request.principal!.storeId!,
+      userId: request.principal!.id,
+      note: body.note,
+      evidenceImageUrl: body.evidence_image_url,
+      items: body.items.map((item) => ({
+        productId: item.product_id,
+        receivedQty: item.received_qty,
+        damagedQty: item.damaged_qty,
+        note: item.note,
+      })),
+    });
+    response.json(receipt);
+  });
+
+  router.get("/shortage-reports", async (request, response) => {
+    const result = await database.query(
+      `SELECT report.*, order_row.po_code, COUNT(item.id)::INT AS item_count
+       FROM shortage_reports AS report
+       JOIN warehouse_orders AS order_row ON order_row.id = report.wh_order_id
+       LEFT JOIN shortage_report_items AS item ON item.report_id = report.id
+       WHERE report.store_id = $1
+       GROUP BY report.id, order_row.po_code ORDER BY report.created_at DESC`,
+      [request.principal!.storeId],
+    );
+    response.json(result.rows);
+  });
+
+  router.post("/shelf-audit/analyze", async (request, response) => {
+    const body = parse(shelfAuditSchema, request.body);
+    if (!body.image_url && body.method === "CV_CAMERA") {
+      throw new HttpError(400, "Provide an image URL or base64 image data URI", "VALIDATION_ERROR");
+    }
+    let expectedQty = 0;
+    const audit = await inTransaction(database, async (client) => {
+      const product = await client.query("SELECT id FROM products WHERE id = $1 AND is_active = TRUE", [body.product_id]);
+      if (!product.rowCount) throw new HttpError(404, "Product not found", "NOT_FOUND");
+      if (body.model_id) {
+        const model = await client.query("SELECT id FROM cv_models WHERE id = $1", [body.model_id]);
+        if (!model.rowCount) throw new HttpError(404, "CV model not found", "NOT_FOUND");
+      }
+      if (body.sync_inventory) {
+        await client.query(
+          `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
+           VALUES ($1, $2, 0) ON CONFLICT (store_id, product_id) DO NOTHING`,
+          [request.principal!.storeId, body.product_id],
+        );
+      }
+      const current = await client.query<{ current_qty: string }>(
+        `SELECT current_qty FROM store_shelf_inventory
+         WHERE store_id = $1 AND product_id = $2 FOR UPDATE`,
+        [request.principal!.storeId, body.product_id],
+      );
+      expectedQty = Number(current.rows[0]?.current_qty ?? 0);
+      if (body.sync_inventory) {
+        const stock = await client.query<{ current_qty: string }>(
+          `UPDATE store_shelf_inventory SET current_qty = $3, updated_at = NOW()
+           WHERE store_id = $1 AND product_id = $2
+           RETURNING current_qty`,
+          [request.principal!.storeId, body.product_id, body.counted_qty],
+        );
+        await client.query(
+          `INSERT INTO inventory_history
+             (store_id, product_id, change_type, qty_change, qty_after, note, created_by)
+           VALUES ($1, $2, 'SHELF_AUDIT', $3, $4, 'Shelf audit inventory sync', $5)`,
+          [
+            request.principal!.storeId,
+            body.product_id,
+            body.counted_qty - expectedQty,
+            stock.rows[0]!.current_qty,
+            request.principal!.id,
+          ],
+        );
+      }
+      const inserted = await client.query(
+        `INSERT INTO shelf_audit_logs
+           (store_id, product_id, model_id, counted_qty, confidence,
+            detected_boxes_json, method, image_url, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING *`,
+        [
+          request.principal!.storeId,
+          body.product_id,
+          body.model_id ?? null,
+          body.counted_qty,
+          body.confidence ?? null,
+          body.detected_boxes_json === undefined ? null : JSON.stringify(body.detected_boxes_json),
+          body.method,
+          body.image_url ?? null,
+          request.principal!.id,
+        ],
+      );
+      return inserted.rows[0];
+    });
+    response.status(201).json({
+      ...audit,
+      expected_qty: expectedQty,
+      analysis_source: "client-provided-count",
+      message: "No server-side vision inference was run; the supplied count was recorded.",
+    });
+  });
+
+  router.get("/shelf-audit", async (request, response) => {
+    const productId = optionalString(request.query.product_id);
+    if (productId) parse(uuidSchema, productId);
+    const result = await database.query(
+      `SELECT audit.*, product.plu, product.name AS product_name, model.model_name, model.version
+       FROM shelf_audit_logs AS audit
+       JOIN products AS product ON product.id = audit.product_id
+       LEFT JOIN cv_models AS model ON model.id = audit.model_id
+       WHERE audit.store_id = $1 AND ($2::UUID IS NULL OR audit.product_id = $2)
+       ORDER BY audit.created_at DESC LIMIT 500`,
+      [request.principal!.storeId, productId ?? null],
+    );
+    response.json(result.rows);
+  });
+
+  router.get("/cv/models", async (_request, response) => {
+    const result = await database.query("SELECT * FROM cv_models ORDER BY trained_at DESC");
+    response.json(result.rows);
+  });
+
+  return router;
+}
