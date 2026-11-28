@@ -1,0 +1,247 @@
+import { randomUUID } from "node:crypto";
+import type { Database, DbClient } from "./db";
+import { inTransaction } from "./db";
+import { HttpError } from "./errors";
+
+export interface SaleLineInput {
+  productId: string;
+  qty: number;
+  scanMode: "BARCODE" | "HID_SCANNER" | "PLU" | "WEIGHT_TAG" | "CV_CAMERA";
+}
+
+export async function createSale(
+  database: Database,
+  input: { storeId: string; userId: string; paymentMethod: "CASH" | "VIETQR"; items: SaleLineInput[] },
+) {
+  return inTransaction(database, async (client) => {
+    const productIds = [...new Set(input.items.map((item) => item.productId))].sort();
+    const inventory = await client.query<{
+      product_id: string; current_qty: string; selling_price: string;
+    }>(
+      `SELECT stock.product_id, stock.current_qty, product.selling_price
+       FROM store_shelf_inventory AS stock
+       JOIN products AS product ON product.id = stock.product_id
+       WHERE stock.store_id = $1 AND stock.product_id = ANY($2::UUID[])
+       ORDER BY stock.product_id
+       FOR UPDATE OF stock`,
+      [input.storeId, productIds],
+    );
+    const stockByProduct = new Map(inventory.rows.map((row) => [row.product_id, row]));
+    const quantities = new Map<string, number>();
+    for (const item of input.items) quantities.set(item.productId, (quantities.get(item.productId) ?? 0) + item.qty);
+    for (const [productId, qty] of quantities) {
+      const stock = stockByProduct.get(productId);
+      if (!stock) throw new HttpError(409, "Product is not stocked at this store", "INSUFFICIENT_STOCK");
+      if (Number(stock.current_qty) < qty) {
+        throw new HttpError(409, "Insufficient shelf stock", "INSUFFICIENT_STOCK");
+      }
+    }
+
+    const items = input.items.map((item) => {
+      const stock = stockByProduct.get(item.productId)!;
+      const unitPrice = Number(stock.selling_price);
+      return { ...item, unitPrice, lineTotal: Number((unitPrice * item.qty).toFixed(2)) };
+    });
+    const total = Number(items.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2));
+    const orderCode = `POS-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const order = await client.query<{ id: string; order_code: string; total_amount: string; created_at: Date }>(
+      `INSERT INTO sales_orders (order_code, store_id, created_by, total_amount, payment_method)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, order_code, total_amount, created_at`,
+      [orderCode, input.storeId, input.userId, total, input.paymentMethod],
+    );
+    const createdOrder = order.rows[0]!;
+    for (const item of items) {
+      await client.query(
+        `INSERT INTO sales_order_items (order_id, product_id, qty_sold, unit_price, line_total, scan_mode)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [createdOrder.id, item.productId, item.qty, item.unitPrice, item.lineTotal, item.scanMode],
+      );
+    }
+    for (const [productId, qty] of quantities) {
+      const update = await client.query<{ current_qty: string }>(
+        `UPDATE store_shelf_inventory
+         SET current_qty = current_qty - $3, updated_at = NOW()
+         WHERE store_id = $1 AND product_id = $2
+         RETURNING current_qty`,
+        [input.storeId, productId, qty],
+      );
+      await client.query(
+        `INSERT INTO inventory_history
+           (store_id, product_id, change_type, qty_change, qty_after, reference_id, note, created_by)
+         VALUES ($1, $2, 'SALE_POS', $3, $4, $5, $6, $7)`,
+        [input.storeId, productId, -qty, update.rows[0]!.current_qty, createdOrder.id, "POS sale", input.userId],
+      );
+    }
+    return { ...createdOrder, total_amount: total, items };
+  });
+}
+
+export interface ForecastInput {
+  currentQty: number;
+  inTransitQty: number;
+  minQty: number;
+  maxQty: number;
+  avgDailySales: number;
+  leadTimeDays: number;
+  qtyPerUom: number;
+}
+
+export function calculateForecast(input: ForecastInput) {
+  const projectedQty = input.currentQty + input.inTransitQty - input.avgDailySales * input.leadTimeDays;
+  const suggestedUomQty = projectedQty <= input.minQty
+    ? Math.ceil(Math.max(0, input.maxQty - projectedQty) / input.qtyPerUom)
+    : 0;
+  return { projectedQty: Number(projectedQty.toFixed(2)), suggestedUomQty };
+}
+
+export function calculateWeightedEan(code: string): { plu: string; qty: number } | null {
+  if (!/^[2][0-9]\d{11}$/.test(code)) return null;
+  const checkDigit = Number(code[12]);
+  const sum = [...code.slice(0, 12)].reduce((total, digit, index) => {
+    const positionFromRight = 12 - index;
+    return total + Number(digit) * (positionFromRight % 2 === 0 ? 3 : 1);
+  }, 0);
+  if ((10 - (sum % 10)) % 10 !== checkDigit) return null;
+  return { plu: code.slice(2, 7), qty: Number(code.slice(7, 12)) / 1000 };
+}
+
+export async function lockWarehouseOrder(client: DbClient, storeId: string, orderId: string) {
+  const order = await client.query<{
+    id: string; po_code: string; status: string; store_id: string;
+  }>(
+    `SELECT id, po_code, status, store_id
+     FROM warehouse_orders
+     WHERE id = $1 AND store_id = $2
+     FOR UPDATE`,
+    [orderId, storeId],
+  );
+  if (!order.rows[0]) throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
+  if (!["SENT_TO_WH", "IN_TRANSIT"].includes(order.rows[0].status)) {
+    throw new HttpError(409, "Warehouse order has already been received", "INVALID_ORDER_STATE");
+  }
+  return order.rows[0];
+}
+
+export async function receiveWarehouseOrder(
+  database: Database,
+  input: {
+    orderId: string;
+    storeId: string;
+    userId: string;
+    note?: string;
+    evidenceImageUrl?: string;
+    items: Array<{ productId: string; receivedQty: number; damagedQty: number; note?: string }>;
+  },
+) {
+  return inTransaction(database, async (client) => {
+    const order = await lockWarehouseOrder(client, input.storeId, input.orderId);
+    const orderItems = await client.query<{
+      id: string; product_id: string; expected_retail_qty: string; actual_received_retail_qty: string;
+    }>(
+      `SELECT id, product_id, expected_retail_qty, actual_received_retail_qty
+       FROM warehouse_order_items WHERE wh_order_id = $1
+       ORDER BY product_id FOR UPDATE`,
+      [order.id],
+    );
+    const received = new Map(input.items.map((item) => [item.productId, item]));
+    if (received.size !== orderItems.rowCount || orderItems.rows.some((item) => !received.has(item.product_id))) {
+      throw new HttpError(400, "Provide one receipt result for every order line", "INVALID_RECEIPT");
+    }
+    const discrepancies: Array<{ productId: string; expected: number; actual: number; missing: number; reason: string }> = [];
+    for (const line of orderItems.rows) {
+      const receipt = received.get(line.product_id)!;
+      const expected = Number(line.expected_retail_qty);
+      const totalReceived = receipt.receivedQty + receipt.damagedQty;
+      if (totalReceived > expected) {
+        throw new HttpError(400, "Received quantity cannot exceed the expected quantity", "INVALID_RECEIPT");
+      }
+      const missing = Math.max(0, expected - totalReceived);
+      if (receipt.damagedQty > 0) {
+        discrepancies.push({
+          productId: line.product_id,
+          expected,
+          actual: receipt.damagedQty,
+          missing: receipt.damagedQty,
+          reason: "DAMAGED",
+        });
+      }
+      if (missing > 0) {
+        discrepancies.push({
+          productId: line.product_id,
+          expected,
+          actual: receipt.receivedQty,
+          missing,
+          reason: "MISSING_ON_TRUCK",
+        });
+      }
+      await client.query(
+        `UPDATE warehouse_order_items
+         SET actual_received_retail_qty = $2,
+             item_status = CASE
+               WHEN $2 = expected_retail_qty AND $3 = 0 THEN 'MATCHED'
+               ELSE 'SHORTAGE'
+             END
+         WHERE id = $1`,
+        [line.id, totalReceived, receipt.damagedQty],
+      );
+      if (receipt.receivedQty > 0) {
+        const stock = await client.query<{ current_qty: string }>(
+          `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (store_id, product_id)
+           DO UPDATE SET current_qty = store_shelf_inventory.current_qty + EXCLUDED.current_qty,
+                         updated_at = NOW()
+           RETURNING current_qty`,
+          [input.storeId, line.product_id, receipt.receivedQty],
+        );
+        await client.query(
+          `INSERT INTO inventory_history
+             (store_id, product_id, change_type, qty_change, qty_after, reference_id, note, created_by)
+           VALUES ($1, $2, 'WH_RECEIVE', $3, $4, $5, $6, $7)`,
+          [
+            input.storeId,
+            line.product_id,
+            receipt.receivedQty,
+            stock.rows[0]!.current_qty,
+            order.id,
+            receipt.note ?? input.note ?? "Warehouse receipt",
+            input.userId,
+          ],
+        );
+      }
+    }
+    const status = discrepancies.length > 0 ? "RECEIVED_ISSUE" : "RECEIVED_OK";
+    await client.query(
+      "UPDATE warehouse_orders SET status = $2, received_at = NOW(), note = COALESCE($3, note) WHERE id = $1",
+      [order.id, status, input.note],
+    );
+    let reportId: string | null = null;
+    if (discrepancies.length) {
+      const report = await client.query<{ id: string }>(
+        `INSERT INTO shortage_reports
+           (report_code, wh_order_id, store_id, reported_by, status, note, evidence_image_url)
+         VALUES ($1, $2, $3, $4, 'OPEN', $5, $6)
+         RETURNING id`,
+        [
+          `SR-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`,
+          order.id,
+          input.storeId,
+          input.userId,
+          input.note ?? null,
+          input.evidenceImageUrl ?? null,
+        ],
+      );
+      reportId = report.rows[0]!.id;
+      for (const discrepancy of discrepancies) {
+        await client.query(
+          `INSERT INTO shortage_report_items
+             (report_id, product_id, expected_qty, actual_qty, missing_qty, reason)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [reportId, discrepancy.productId, discrepancy.expected, discrepancy.actual, discrepancy.missing, discrepancy.reason],
+        );
+      }
+    }
+    return { orderId: order.id, status, shortageReportId: reportId };
+  });
+}
