@@ -31,4 +31,4 @@ services:
         destination: /index.html
     envVars:
       - key: API_BASE_URL
-     value: https://maxidi-backend.onrender.com
+        value: https://maxidi-backend.onrender.com
