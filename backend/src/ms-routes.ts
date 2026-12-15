@@ -115,9 +115,11 @@ export function createMSRouter(database: Database) {
       `SELECT product.id, product.plu, product.name, product.dispo_code,
               product.uom, product.qty_per_uom, product.retail_unit, product.is_weighted,
               product.selling_price, stock.current_qty, stock.min_qty, stock.max_qty,
+              dispo.lead_time_days,
               stock.shelf_location, status.fill_percent AS fill_percentage,
               status.status_color, status.in_transit_qty, status.suggested_uom_qty
        FROM products AS product
+       JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
        LEFT JOIN store_shelf_inventory AS stock
          ON stock.product_id = product.id AND stock.store_id = $1
        LEFT JOIN v_store_shelf_status AS status
@@ -126,7 +128,7 @@ export function createMSRouter(database: Database) {
          AND ($2::TEXT IS NULL OR product.dispo_code = $2)
          AND ($3::TEXT IS NULL OR product.plu ILIKE '%' || $3 || '%'
               OR product.name ILIKE '%' || $3 || '%')
-       ORDER BY product.name LIMIT 500`,
+       ORDER BY product.name LIMIT 1000`,
       [request.principal!.storeId, dispoCode ?? null, search || null],
     );
     response.json(result.rows);
@@ -278,11 +280,31 @@ export function createMSRouter(database: Database) {
   router.post("/forecast", async (request, response) => {
     const body = parse(forecastSchema, request.body ?? {});
     const result = await database.query<{
-      store_id: string; product_id: string; plu: string; name: string;
+      store_id: string; product_id: string; plu: string; name: string; dispo_code: string;
       current_qty: string; in_transit_qty: string; min_qty: string; max_qty: string;
       qty_per_uom: string; lead_time_days: number; avg_daily_sales: string;
     }>(
-      `SELECT stock.store_id, product.id AS product_id, product.plu, product.name,
+      `WITH sales AS (
+         SELECT order_row.store_id, item.product_id, SUM(item.qty_sold) AS qty_sold
+         FROM sales_order_items AS item
+         JOIN sales_orders AS order_row ON order_row.id = item.order_id
+         WHERE order_row.store_id = $1
+           AND order_row.created_at >= NOW() - INTERVAL '30 days'
+           AND ($2::UUID[] IS NULL OR item.product_id = ANY($2::UUID[]))
+         GROUP BY order_row.store_id, item.product_id
+       ),
+       transit AS (
+         SELECT wh_order.store_id, wh_item.product_id,
+                SUM(GREATEST(wh_item.expected_retail_qty - wh_item.actual_received_retail_qty, 0)) AS in_transit_qty
+         FROM warehouse_orders AS wh_order
+         JOIN warehouse_order_items AS wh_item ON wh_item.wh_order_id = wh_order.id
+         WHERE wh_order.store_id = $1
+           AND wh_order.status IN ('SENT_TO_WH', 'IN_TRANSIT')
+           AND ($2::UUID[] IS NULL OR wh_item.product_id = ANY($2::UUID[]))
+         GROUP BY wh_order.store_id, wh_item.product_id
+       )
+       SELECT stock.store_id, product.id AS product_id, product.plu, product.name,
+              product.dispo_code,
               stock.current_qty, stock.min_qty, stock.max_qty, product.qty_per_uom,
               dispo.lead_time_days,
               COALESCE(sales.qty_sold / 30.0, 0)::NUMERIC(10,2) AS avg_daily_sales,
@@ -290,20 +312,8 @@ export function createMSRouter(database: Database) {
        FROM store_shelf_inventory AS stock
        JOIN products AS product ON product.id = stock.product_id
        JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
-       LEFT JOIN LATERAL (
-         SELECT SUM(item.qty_sold) AS qty_sold
-         FROM sales_order_items AS item
-         JOIN sales_orders AS order_row ON order_row.id = item.order_id
-         WHERE item.product_id = product.id AND order_row.store_id = stock.store_id
-           AND order_row.created_at >= NOW() - INTERVAL '30 days'
-       ) AS sales ON TRUE
-       LEFT JOIN LATERAL (
-         SELECT SUM(GREATEST(wh_item.expected_retail_qty - wh_item.actual_received_retail_qty, 0)) AS in_transit_qty
-         FROM warehouse_orders AS wh_order
-         JOIN warehouse_order_items AS wh_item ON wh_item.wh_order_id = wh_order.id
-         WHERE wh_order.store_id = stock.store_id AND wh_item.product_id = product.id
-           AND wh_order.status IN ('SENT_TO_WH', 'IN_TRANSIT')
-       ) AS transit ON TRUE
+       LEFT JOIN sales ON sales.store_id = stock.store_id AND sales.product_id = product.id
+       LEFT JOIN transit ON transit.store_id = stock.store_id AND transit.product_id = product.id
        WHERE stock.store_id = $1 AND product.is_active = TRUE
          AND ($2::UUID[] IS NULL OR product.id = ANY($2::UUID[]))
        ORDER BY product.dispo_code, product.name`,
@@ -330,23 +340,51 @@ export function createMSRouter(database: Database) {
       };
     });
     const saved = await inTransaction(database, async (client) => {
-      const inserted = [];
-      for (const forecast of forecasts) {
-        const row = await client.query(
-          `INSERT INTO replenishment_forecasts
+      if (forecasts.length === 0) return [];
+      const inserted = await client.query(
+        `WITH source AS (
+           SELECT * FROM jsonb_to_recordset($1::JSONB) AS value(
+             store_id UUID, product_id UUID, avg_daily_sales NUMERIC,
+             current_qty NUMERIC, in_transit_qty NUMERIC,
+             projected_qty_at_delivery NUMERIC, suggested_uom_qty INTEGER,
+             status TEXT, plu TEXT, product_name TEXT, lead_time_days INTEGER,
+             dispo_code TEXT
+           )
+         ),
+         saved AS (
+           INSERT INTO replenishment_forecasts
              (store_id, product_id, avg_daily_sales, current_qty, in_transit_qty,
               projected_qty_at_delivery, suggested_uom_qty, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-           RETURNING *`,
-          [
-            forecast.store_id, forecast.product_id, forecast.avg_daily_sales,
-            forecast.current_qty, forecast.in_transit_qty, forecast.projected_qty_at_delivery,
-            forecast.suggested_uom_qty, forecast.status,
-          ],
-        );
-        inserted.push({ ...row.rows[0], plu: forecast.plu, product_name: forecast.name, lead_time_days: forecast.lead_time_days });
+           SELECT store_id, product_id, avg_daily_sales, current_qty, in_transit_qty,
+                  projected_qty_at_delivery, suggested_uom_qty, status
+           FROM source
+           RETURNING *
+         )
+         SELECT saved.*, source.plu, source.product_name, source.lead_time_days
+         FROM saved
+         JOIN source USING (store_id, product_id)
+         ORDER BY source.dispo_code, source.product_name`,
+        [
+          JSON.stringify(forecasts.map((forecast) => ({
+            store_id: forecast.store_id,
+            product_id: forecast.product_id,
+            avg_daily_sales: forecast.avg_daily_sales,
+            current_qty: forecast.current_qty,
+            in_transit_qty: forecast.in_transit_qty,
+            projected_qty_at_delivery: forecast.projected_qty_at_delivery,
+            suggested_uom_qty: forecast.suggested_uom_qty,
+            status: forecast.status,
+            plu: forecast.plu,
+            product_name: forecast.name,
+            lead_time_days: forecast.lead_time_days,
+            dispo_code: forecast.dispo_code,
+          }))),
+        ],
+      );
+      if (inserted.rows.length !== forecasts.length) {
+        throw new Error("Forecast insert count did not match calculated products");
       }
-      return inserted;
+      return inserted.rows;
     });
     response.json(saved);
   });
@@ -377,7 +415,7 @@ export function createMSRouter(database: Database) {
       const created = await client.query(
         `INSERT INTO warehouse_orders
            (po_code, store_id, created_by, status, order_date, expected_delivery_date, note)
-         VALUES ($1, $2, $3, 'SENT_TO_WH', CURRENT_DATE, CURRENT_DATE + $4, $5)
+           VALUES ($1, $2, $3, 'PENDING', CURRENT_DATE, CURRENT_DATE + $4, $5)
          RETURNING *`,
         [poCode, request.principal!.storeId, request.principal!.id, leadTime, body.note ?? null],
       );

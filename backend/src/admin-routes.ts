@@ -44,6 +44,9 @@ const shortageUpdateSchema = z.object({
   status: z.enum(["OPEN", "RESOLVED"]),
   note: z.string().trim().max(4000).nullable().optional(),
 });
+const warehouseOrderStatusSchema = z.object({
+  status: z.enum(["APPROVED", "IN_TRANSIT"]),
+});
 const activeSchema = z.object({ is_active: z.boolean() });
 
 function queryString(value: unknown): string | undefined {
@@ -369,6 +372,31 @@ export function createAdminRouter(database: Database) {
       [status ?? null],
     );
     response.json(result.rows);
+  });
+
+  router.patch("/warehouse-orders/:orderId/status", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(warehouseOrderStatusSchema, request.body);
+    const order = await inTransaction(database, async (client) => {
+      const current = await client.query<{ status: string }>(
+        "SELECT status FROM warehouse_orders WHERE id = $1 FOR UPDATE",
+        [orderId],
+      );
+      const currentStatus = current.rows[0]?.status;
+      if (!currentStatus) {
+        throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
+      }
+      const expectedCurrentStatus = body.status === "APPROVED" ? "PENDING" : "APPROVED";
+      if (currentStatus !== expectedCurrentStatus) {
+        throw new HttpError(409, "Invalid warehouse order status transition", "INVALID_STATUS_TRANSITION");
+      }
+      const updated = await client.query(
+        "UPDATE warehouse_orders SET status = $2 WHERE id = $1 RETURNING *",
+        [orderId, body.status],
+      );
+      return updated.rows[0];
+    });
+    response.json(order);
   });
 
   router.get("/shortage-reports", async (request, response) => {

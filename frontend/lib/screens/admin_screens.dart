@@ -1092,6 +1092,7 @@ class _AdminOrderList extends ConsumerStatefulWidget {
 
 class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
   late Future<List<Json>> _orders;
+  final Set<String> _updating = {};
 
   @override
   void initState() {
@@ -1109,6 +1110,33 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
 
   void _reload() => setState(() => _orders = _load());
 
+  Future<void> _updateStatus(Json order, String status) async {
+    final id = textOf(order, 'id');
+    setState(() => _updating.add(id));
+    try {
+      await ref
+          .read(apiClientProvider)
+          .dio
+          .patch<Json>(
+            '/api/admin/warehouse-orders/$id/status',
+            data: {'status': status},
+          );
+      if (mounted) {
+        _adminNotice(
+          context,
+          status == 'APPROVED'
+              ? 'Đã duyệt đơn hàng.'
+              : 'Đã xuất kho, đơn đang IN_TRANSIT.',
+        );
+        _reload();
+      }
+    } on DioException catch (error) {
+      if (mounted) _adminNotice(context, apiError(error));
+    } finally {
+      if (mounted) setState(() => _updating.remove(id));
+    }
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<List<Json>>(
     future: _orders,
@@ -1122,24 +1150,48 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
       return ListView(
         padding: const EdgeInsets.all(18),
         children: [
-          const Padding(
-            padding: EdgeInsets.only(bottom: 10),
-            child: Text(
-              'API hiện hỗ trợ xem đơn hàng và trạng thái, nhưng chưa có route cập nhật trạng thái IN_TRANSIT.',
-              style: TextStyle(color: Color(0xff8a5600)),
-            ),
-          ),
           for (final order in snapshot.data!)
             Card(
-              child: ListTile(
-                leading: const Icon(Icons.inventory_outlined),
-                title: Text(
-                  '${textOf(order, 'po_code')} · ${textOf(order, 'store_code')} ${textOf(order, 'store_name')}',
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.inventory_outlined),
+                      title: Text(
+                        '${textOf(order, 'po_code')} · ${textOf(order, 'store_code')} ${textOf(order, 'store_name')}',
+                      ),
+                      subtitle: Text(
+                        '${numberOf(order, 'item_count').toInt()} dòng · Người tạo ${textOf(order, 'created_by_username')} · Ngày giao ${textOf(order, 'expected_delivery_date')}',
+                      ),
+                      trailing: Chip(label: Text(textOf(order, 'status'))),
+                    ),
+                    if (textOf(order, 'status') == 'PENDING' ||
+                        textOf(order, 'status') == 'APPROVED')
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                          child: FilledButton(
+                            onPressed: _updating.contains(textOf(order, 'id'))
+                                ? null
+                                : () => _updateStatus(
+                                    order,
+                                    textOf(order, 'status') == 'PENDING'
+                                        ? 'APPROVED'
+                                        : 'IN_TRANSIT',
+                                  ),
+                            child: Text(
+                              textOf(order, 'status') == 'PENDING'
+                                  ? 'Duyệt đơn'
+                                  : 'Xuất kho (IN_TRANSIT)',
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-                subtitle: Text(
-                  '${numberOf(order, 'item_count').toInt()} dòng · Người tạo ${textOf(order, 'created_by_username')} · Ngày giao ${textOf(order, 'expected_delivery_date')}',
-                ),
-                trailing: Chip(label: Text(textOf(order, 'status'))),
               ),
             ),
         ],

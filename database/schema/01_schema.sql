@@ -137,7 +137,7 @@ CREATE TABLE IF NOT EXISTS warehouse_orders (
     store_id UUID NOT NULL REFERENCES stores(id) ON DELETE RESTRICT,
     created_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     status VARCHAR(20) NOT NULL CHECK (
-        status IN ('SENT_TO_WH', 'IN_TRANSIT', 'RECEIVED_OK', 'RECEIVED_ISSUE')
+        status IN ('PENDING', 'APPROVED', 'SENT_TO_WH', 'IN_TRANSIT', 'RECEIVED_OK', 'RECEIVED_ISSUE')
     ),
     order_date DATE NOT NULL DEFAULT CURRENT_DATE,
     expected_delivery_date DATE NOT NULL,
@@ -340,6 +340,12 @@ CREATE INDEX IF NOT EXISTS idx_products_dispo_code
 
 CREATE INDEX IF NOT EXISTS idx_sales_orders_store_created_at
     ON sales_orders (store_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_sales_order_items_order_product
+    ON sales_order_items (order_id, product_id);
+
+CREATE INDEX IF NOT EXISTS idx_warehouse_orders_store_status
+    ON warehouse_orders (store_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_inventory_history_store_product_created_at
     ON inventory_history (store_id, product_id, created_at);

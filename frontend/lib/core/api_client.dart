@@ -38,8 +38,9 @@ class ApiClient {
       dio = Dio(
         BaseOptions(
           baseUrl: apiBaseUrl,
-          connectTimeout: const Duration(seconds: 15),
-          receiveTimeout: const Duration(seconds: 30),
+          connectTimeout: const Duration(seconds: 60),
+          receiveTimeout: const Duration(seconds: 60),
+          sendTimeout: const Duration(seconds: 60),
           headers: const {'content-type': 'application/json'},
         ),
       ) {
@@ -98,8 +99,9 @@ class ApiClient {
     final refreshDio = Dio(
       BaseOptions(
         baseUrl: apiBaseUrl,
-        connectTimeout: const Duration(seconds: 15),
-        receiveTimeout: const Duration(seconds: 30),
+        connectTimeout: const Duration(seconds: 60),
+        receiveTimeout: const Duration(seconds: 60),
+        sendTimeout: const Duration(seconds: 60),
         headers: const {'content-type': 'application/json'},
       ),
     );
