@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,16 +14,10 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../core/api_client.dart';
 import '../core/barcode.dart';
 import '../core/format.dart';
+import '../core/report_export.dart';
 import '../core/widgets.dart';
 import '../core/vietqr.dart';
 import '../widgets/shelf_stock_bar.dart';
-
-String _today() {
-  final date = DateTime.now();
-  return '${date.year.toString().padLeft(4, '0')}-'
-      '${date.month.toString().padLeft(2, '0')}-'
-      '${date.day.toString().padLeft(2, '0')}';
-}
 
 void _notice(BuildContext context, String message) {
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
@@ -36,20 +31,247 @@ class MsDashboardScreen extends ConsumerStatefulWidget {
 }
 
 class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
+  late DateTime _from;
+  late DateTime _to;
+  int? _presetDays = 1;
   late Future<List<Object?>> _data;
+  String? _salesError;
 
   @override
   void initState() {
     super.initState();
+    _from = DateTime.now();
+    _to = DateTime.now();
     _data = _load();
   }
+
+  String _date(DateTime value) =>
+      '${value.year.toString().padLeft(4, '0')}-'
+      '${value.month.toString().padLeft(2, '0')}-'
+      '${value.day.toString().padLeft(2, '0')}';
+
+  bool _hasCompletePaymentData(Json revenue, List<Json> sales) =>
+      _hasCompleteSalesList(revenue, sales) &&
+      sales.every((sale) {
+        final method = textOf(sale, 'payment_method');
+        return method == 'CASH' || method == 'VIETQR';
+      });
+
+  bool _hasCompleteSalesList(Json revenue, List<Json> sales) {
+    final salesAreComplete = sales.every((sale) {
+      final amount = sale['total_amount'];
+      return amount is num || double.tryParse(amount?.toString() ?? '') != null;
+    });
+    final salesTotal = sales.fold<double>(
+      0,
+      (total, sale) => total + numberOf(sale, 'total_amount'),
+    );
+    return _salesError == null &&
+        salesAreComplete &&
+        sales.length == numberOf(revenue, 'order_count').toInt() &&
+        (salesTotal - numberOf(revenue, 'total_revenue')).abs() < 1;
+  }
+
+  List<_DailyRevenuePoint>? _dailyPoints(Json revenue, List<Json> sales) {
+    if (!_hasCompleteSalesList(revenue, sales)) return null;
+    final from = DateTime(_from.year, _from.month, _from.day);
+    final to = DateTime(_to.year, _to.month, _to.day);
+    final dayCount = to.difference(from).inDays + 1;
+    if (dayCount <= 0) return null;
+
+    final amounts = <String, double>{};
+    for (var offset = 0; offset < dayCount; offset++) {
+      final day = from.add(Duration(days: offset));
+      amounts[_date(day)] = 0;
+    }
+    for (final sale in sales) {
+      final createdAt = sale['created_at']?.toString();
+      final parsed = createdAt == null ? null : DateTime.tryParse(createdAt);
+      if (parsed == null) return null;
+      final utc = parsed.toUtc();
+      final key = _date(DateTime.utc(utc.year, utc.month, utc.day));
+      if (!amounts.containsKey(key)) return null;
+      amounts.update(key, (amount) => amount + numberOf(sale, 'total_amount'));
+    }
+    return [
+      for (final entry in amounts.entries)
+        _DailyRevenuePoint(DateTime.parse(entry.key), entry.value),
+    ];
+  }
+
+  _SalesBreakdown? _itemBreakdown(
+    Json revenue,
+    List<Json> sales,
+    List<Json> products,
+  ) {
+    if (!_hasCompleteSalesList(revenue, sales)) return null;
+    final metadata = <String, Json>{
+      for (final product in products)
+        if (textOf(product, 'id').isNotEmpty) textOf(product, 'id'): product,
+    };
+    final totals = <String, _ItemTotals>{};
+    for (final sale in sales) {
+      final rawItems = sale['items'] ?? sale['sale_items'];
+      if (rawItems is! List) return null;
+      final items = asJsonList(rawItems);
+      if (items.length != rawItems.length) return null;
+      var lineTotal = 0.0;
+      for (final item in items) {
+        final productId = textOf(item, 'product_id');
+        final product = metadata[productId];
+        final quantity = _optionalNumber(item, 'qty_sold');
+        final amount = _optionalNumber(item, 'line_total');
+        if (productId.isEmpty ||
+            product == null ||
+            quantity == null ||
+            amount == null) {
+          return null;
+        }
+        lineTotal += amount;
+        final total = totals.putIfAbsent(
+          productId,
+          () => _ItemTotals(
+            plu: textOf(product, 'plu', textOf(item, 'plu')),
+            name: textOf(product, 'name', textOf(item, 'name')),
+            dispo: textOf(product, 'dispo_code'),
+          ),
+        );
+        total.quantity += quantity;
+        total.revenue += amount;
+      }
+      if ((lineTotal - numberOf(sale, 'total_amount')).abs() >= 1) {
+        return null;
+      }
+    }
+    final items =
+        totals.values
+            .map(
+              (total) => _SalesItemContribution(
+                plu: total.plu,
+                name: total.name,
+                dispo: total.dispo,
+                quantity: total.quantity,
+                revenue: total.revenue,
+              ),
+            )
+            .toList()
+          ..sort((a, b) => b.revenue.compareTo(a.revenue));
+    final dispoTotals = <String, double>{};
+    for (final item in items) {
+      dispoTotals.update(
+        item.dispo.isEmpty ? 'Không rõ' : item.dispo,
+        (value) => value + item.revenue,
+        ifAbsent: () => item.revenue,
+      );
+    }
+    return _SalesBreakdown(items: items, dispoTotals: dispoTotals);
+  }
+
+  double? _optionalNumber(Json json, String key) {
+    final value = json[key];
+    if (value is num) return value.toDouble();
+    return double.tryParse(value?.toString() ?? '');
+  }
+
+  Widget _dailyChart(List<_DailyRevenuePoint> points) {
+    if (points.every((point) => point.revenue == 0)) {
+      return const SizedBox(
+        height: 190,
+        child: Center(child: Text('Không phát sinh doanh thu trong kỳ.')),
+      );
+    }
+    final maxRevenue = points
+        .map((point) => point.revenue)
+        .fold<double>(0, (a, b) => a > b ? a : b);
+    final interval = points.length < 6 ? 1 : (points.length / 6).ceil();
+    return SizedBox(
+      height: 220,
+      child: LineChart(
+        LineChartData(
+          minX: 0,
+          maxX: points.length <= 1 ? 1 : (points.length - 1).toDouble(),
+          minY: 0,
+          maxY: maxRevenue <= 0 ? 1 : maxRevenue * 1.15,
+          gridData: const FlGridData(show: true, drawVerticalLine: false),
+          borderData: FlBorderData(show: false),
+          lineBarsData: [
+            LineChartBarData(
+              spots: [
+                for (var index = 0; index < points.length; index++)
+                  FlSpot(index.toDouble(), points[index].revenue),
+              ],
+              color: const Color(0xff0f2942),
+              barWidth: 2.5,
+              dotData: const FlDotData(show: false),
+            ),
+          ],
+          titlesData: FlTitlesData(
+            topTitles: const AxisTitles(
+              sideTitles: SideTitles(showTitles: false),
+            ),
+            rightTitles: const AxisTitles(
+              sideTitles: SideTitles(showTitles: false),
+            ),
+            leftTitles: AxisTitles(
+              sideTitles: SideTitles(
+                showTitles: true,
+                reservedSize: 64,
+                getTitlesWidget: (value, meta) => SideTitleWidget(
+                  meta: meta,
+                  child: Text(
+                    money(value),
+                    style: const TextStyle(fontSize: 9),
+                  ),
+                ),
+              ),
+            ),
+            bottomTitles: AxisTitles(
+              sideTitles: SideTitles(
+                showTitles: true,
+                reservedSize: 28,
+                interval: interval.toDouble(),
+                getTitlesWidget: (value, meta) {
+                  final index = value.toInt();
+                  if (index < 0 || index >= points.length) {
+                    return const SizedBox.shrink();
+                  }
+                  final date = points[index].date;
+                  return SideTitleWidget(
+                    meta: meta,
+                    child: Text(
+                      '${date.month}/${date.day}',
+                      style: const TextStyle(fontSize: 9),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _shareIndicator(double revenue, double total, Color color) => Row(
+    children: [
+      Expanded(
+        child: LinearProgressIndicator(
+          value: total <= 0 ? 0 : (revenue / total).clamp(0, 1).toDouble(),
+          color: color,
+          backgroundColor: const Color(0xffe2e8f0),
+        ),
+      ),
+      const SizedBox(width: 8),
+      Text(total <= 0 ? '—' : '${(revenue / total * 100).toStringAsFixed(1)}%'),
+    ],
+  );
 
   Future<List<Object?>> _load() async {
     final api = ref.read(apiClientProvider).dio;
     final results = await Future.wait([
       api.get<Json>(
         '/api/ms/revenue',
-        queryParameters: {'from': _today(), 'to': _today()},
+        queryParameters: {'from': _date(_from), 'to': _date(_to)},
       ),
       api.get<List<dynamic>>('/api/ms/shelf'),
       api.get<List<dynamic>>(
@@ -60,11 +282,100 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
         '/api/ms/warehouse-orders',
         queryParameters: {'status': 'IN_TRANSIT'},
       ),
+      api.get<List<dynamic>>('/api/ms/products'),
     ]);
-    return results.map((response) => response.data).toList();
+    List<dynamic>? sales;
+    try {
+      sales = (await api.get<List<dynamic>>(
+        '/api/ms/sales',
+        queryParameters: {'from': _date(_from), 'to': _date(_to)},
+      )).data;
+      _salesError = null;
+    } on DioException catch (error) {
+      _salesError = apiError(error);
+    }
+    return [...results.map((response) => response.data), sales];
   }
 
   void _reload() => setState(() => _data = _load());
+
+  void _setPreset(int days) {
+    final today = DateTime.now();
+    setState(() {
+      _presetDays = days;
+      _to = DateTime(today.year, today.month, today.day);
+      _from = _to.subtract(Duration(days: days - 1));
+      _data = _load();
+    });
+  }
+
+  Future<void> _selectRange() async {
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now(),
+      initialDateRange: DateTimeRange(start: _from, end: _to),
+    );
+    if (range == null) return;
+    setState(() {
+      _presetDays = null;
+      _from = range.start;
+      _to = range.end;
+      _data = _load();
+    });
+  }
+
+  Future<void> _export(
+    Json revenue,
+    List<Json> sales,
+    List<Json> products,
+  ) async {
+    final hasPayments = _hasCompletePaymentData(revenue, sales);
+    final daily = _dailyPoints(revenue, sales);
+    final breakdown = _itemBreakdown(revenue, sales, products);
+    final qr = sales
+        .where((sale) => textOf(sale, 'payment_method') == 'VIETQR')
+        .fold<double>(
+          0,
+          (total, sale) => total + numberOf(sale, 'total_amount'),
+        );
+    String cell(Object? value) =>
+        '"${value?.toString().replaceAll('"', '""') ?? ''}"';
+    final rows = <String>[
+      'Metric,Value',
+      'From,${_date(_from)}',
+      'To,${_date(_to)}',
+      'Total revenue,${numberOf(revenue, 'total_revenue')}',
+      'Invoices,${numberOf(revenue, 'order_count').toInt()}',
+      'Average order value,${numberOf(revenue, 'order_count') == 0 ? '' : numberOf(revenue, 'total_revenue') / numberOf(revenue, 'order_count')}',
+      'VietQR revenue,${hasPayments ? qr : 'Unavailable'}',
+      'VietQR share,${hasPayments && numberOf(revenue, 'total_revenue') > 0 ? qr / numberOf(revenue, 'total_revenue') * 100 : 'Unavailable'}',
+      '',
+      'Daily revenue,Date,Revenue',
+      if (daily == null)
+        'Unavailable,Sales list incomplete or timestamps unavailable,'
+      else
+        for (final point in daily)
+          'Daily,${_date(point.date)},${point.revenue}',
+      '',
+      'Section,PLU,Name,Dispo,Quantity,Revenue,Revenue share %',
+      if (breakdown == null)
+        'Unavailable,Sales incomplete or product metadata unavailable,,,,,'
+      else ...[
+        for (final dispo in breakdown.dispoTotals.entries)
+          'Dispo,${cell(dispo.key)},,,,${dispo.value},${numberOf(revenue, 'total_revenue') == 0 ? '' : (dispo.value / numberOf(revenue, 'total_revenue') * 100).toStringAsFixed(2)}',
+        for (final item in breakdown.items.take(10))
+          'Product,${cell(item.plu)},${cell(item.name)},${cell(item.dispo)},'
+              '${item.quantity},${item.revenue},'
+              '${numberOf(revenue, 'total_revenue') == 0 ? '' : (item.revenue / numberOf(revenue, 'total_revenue') * 100).toStringAsFixed(2)}',
+      ],
+    ];
+    final message = await exportCsv(
+      rows.join('\r\n'),
+      'maxidi-ms-revenue-${_date(_to)}.csv',
+    );
+    if (mounted) _notice(context, message);
+  }
 
   @override
   Widget build(BuildContext context) => FutureBuilder<List<Object?>>(
@@ -80,6 +391,32 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
       final shelf = asJsonList(snapshot.data![1]);
       final warehouseSent = asJsonList(snapshot.data![2]);
       final warehouseTransit = asJsonList(snapshot.data![3]);
+      final products = asJsonList(snapshot.data![4]);
+      final sales = snapshot.data![5] == null
+          ? <Json>[]
+          : asJsonList(snapshot.data![5]);
+      final paymentDataValid =
+          snapshot.data![5] != null && _hasCompletePaymentData(revenue, sales);
+      final dailyPoints = snapshot.data![5] == null
+          ? null
+          : _dailyPoints(revenue, sales);
+      final itemBreakdown = snapshot.data![5] == null
+          ? null
+          : _itemBreakdown(revenue, sales, products);
+      final cash = sales
+          .where((sale) => textOf(sale, 'payment_method') == 'CASH')
+          .fold<double>(
+            0,
+            (total, sale) => total + numberOf(sale, 'total_amount'),
+          );
+      final qr = sales
+          .where((sale) => textOf(sale, 'payment_method') == 'VIETQR')
+          .fold<double>(
+            0,
+            (total, sale) => total + numberOf(sale, 'total_amount'),
+          );
+      final orderCount = numberOf(revenue, 'order_count');
+      final totalRevenue = numberOf(revenue, 'total_revenue');
       final red = shelf.where((row) => row['status_color'] == 'RED').length;
       final yellow = shelf
           .where((row) => row['status_color'] == 'YELLOW')
@@ -90,14 +427,46 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
           padding: const EdgeInsets.all(24),
           children: [
             PageHeading(
-              title: 'Tổng quan cửa hàng',
-              subtitle: 'Tình hình kinh doanh hôm nay · ${_today()}',
+              title: 'Tổng quan doanh thu',
+              subtitle: 'Báo cáo ${_date(_from)} — ${_date(_to)}',
               trailing: IconButton(
                 tooltip: 'Làm mới',
                 onPressed: _reload,
                 icon: const Icon(Icons.refresh),
               ),
             ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final days in const [1, 7, 30])
+                  ChoiceChip(
+                    label: Text(switch (days) {
+                      1 => 'Hôm nay',
+                      7 => '7 ngày',
+                      _ => '30 ngày',
+                    }),
+                    selected: _presetDays == days,
+                    onSelected: (_) => _setPreset(days),
+                  ),
+                OutlinedButton.icon(
+                  onPressed: _selectRange,
+                  icon: const Icon(Icons.date_range_outlined),
+                  label: Text(
+                    _presetDays == null
+                        ? '${_date(_from)} — ${_date(_to)}'
+                        : 'Tùy chọn ngày',
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _export(revenue, sales, products),
+                  icon: const Icon(Icons.download_outlined),
+                  label: const Text('Xuất báo cáo CSV'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
             LayoutBuilder(
               builder: (context, constraints) {
                 final count = constraints.maxWidth > 1000
@@ -107,34 +476,37 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
                     : 1;
                 final cards = [
                   MetricCard(
-                    label: 'Doanh thu hôm nay',
-                    value: money(numberOf(revenue, 'total_revenue')),
+                    label: 'Tổng doanh thu',
+                    value: money(totalRevenue),
                     icon: Icons.payments_outlined,
-                    tint: const Color(0xfffff1df),
-                    detail:
-                        '${numberOf(revenue, 'order_count').toInt()} đơn POS',
+                    tint: const Color(0xffe7edf4),
+                    detail: 'Theo kỳ báo cáo',
                   ),
                   MetricCard(
-                    label: 'Mã kệ cảnh báo đỏ',
-                    value: '$red',
-                    icon: Icons.error_outline,
-                    tint: const Color(0xffffe8e7),
-                    detail: 'Cần bổ sung ngay',
+                    label: 'Số hóa đơn',
+                    value: orderCount.toInt().toString(),
+                    icon: Icons.receipt_long_outlined,
+                    detail: 'Đơn POS',
                   ),
                   MetricCard(
-                    label: 'Mã kệ sắp hết',
-                    value: '$yellow',
-                    icon: Icons.warning_amber_outlined,
-                    tint: const Color(0xfffff4d7),
-                    detail: 'Mức tồn kho vàng',
+                    label: 'Giá trị đơn trung bình · AOV',
+                    value: orderCount == 0
+                        ? '—'
+                        : money(totalRevenue / orderCount),
+                    icon: Icons.calculate_outlined,
+                    detail: orderCount == 0
+                        ? 'Không có hóa đơn'
+                        : 'Tổng / số hóa đơn',
                   ),
                   MetricCard(
-                    label: 'Đơn hàng đang về',
-                    value: '${warehouseSent.length + warehouseTransit.length}',
-                    icon: Icons.local_shipping_outlined,
-                    tint: const Color(0xffe6f4f1),
-                    detail:
-                        '${warehouseSent.length} gửi kho · ${warehouseTransit.length} đang vận chuyển',
+                    label: 'Tỷ lệ thanh toán VietQR',
+                    value: paymentDataValid && totalRevenue > 0
+                        ? '${(qr / totalRevenue * 100).toStringAsFixed(1)}%'
+                        : '—',
+                    icon: Icons.qr_code_2_outlined,
+                    detail: paymentDataValid
+                        ? 'VietQR ${money(qr)} · CASH ${money(cash)}'
+                        : 'Không có payment breakdown khả dụng',
                   ),
                 ];
                 return GridView.count(
@@ -153,27 +525,292 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
               },
             ),
             const SizedBox(height: 22),
-            sectionCard(
-              child: const Row(
-                children: [
-                  Icon(
-                    Icons.tips_and_updates_outlined,
-                    color: Color(0xffed8a24),
-                  ),
-                  SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      'Mở POS để bán hàng, theo dõi tồn kệ và tạo phiếu đặt hàng trực tiếp từ dự báo.',
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final panels = [
+                  sectionCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Doanh thu theo ngày',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 14),
+                        if (dailyPoints == null)
+                          Text(
+                            _salesError == null
+                                ? 'Dữ liệu sales không khớp tổng doanh thu / số hóa đơn '
+                                      'hoặc thiếu timestamp; chuỗi ngày không khả dụng.'
+                                : 'Không tải được dữ liệu sales: $_salesError',
+                          )
+                        else
+                          _dailyChart(dailyPoints),
+                      ],
                     ),
                   ),
+                  sectionCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Cơ cấu phương thức thanh toán',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 14),
+                        if (paymentDataValid && cash + qr > 0)
+                          SizedBox(
+                            height: 150,
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: PieChart(
+                                    PieChartData(
+                                      centerSpaceRadius: 38,
+                                      sections: [
+                                        PieChartSectionData(
+                                          value: cash,
+                                          color: const Color(0xff0f2942),
+                                          title: 'CASH',
+                                          radius: 48,
+                                          titleStyle: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 10,
+                                          ),
+                                        ),
+                                        PieChartSectionData(
+                                          value: qr,
+                                          color: const Color(0xffc8102e),
+                                          title: 'VIETQR',
+                                          radius: 48,
+                                          titleStyle: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 10,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    'CASH  ${money(cash)}\nVIETQR  ${money(qr)}',
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.bodySmall,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else
+                          SizedBox(
+                            height: 110,
+                            child: Center(
+                              child: Text(
+                                paymentDataValid
+                                    ? 'Không phát sinh thanh toán trong kỳ.'
+                                    : _salesError == null
+                                    ? 'Payment breakdown không khả dụng trong payload hiện có.'
+                                    : 'Không tải được dữ liệu thanh toán: $_salesError',
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ];
+                if (constraints.maxWidth > 760) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: panels[0]),
+                      const SizedBox(width: 14),
+                      Expanded(child: panels[1]),
+                    ],
+                  );
+                }
+                return Column(
+                  children: [panels[0], const SizedBox(height: 12), panels[1]],
+                );
+              },
+            ),
+            sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Đóng góp theo Dispo / mặt hàng',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    itemBreakdown == null
+                        ? 'Sales có giới hạn 500 dòng; chỉ tính khi số dòng và tổng '
+                              'khớp doanh thu, line_total/qty_sold hợp lệ, và mọi '
+                              'product_id khớp catalog tối đa 1.000 sản phẩm.'
+                        : 'Tỷ trọng tính trên tổng doanh thu POS; mặt hàng hiển thị '
+                              'tối đa 10 dòng.',
+                  ),
+                  const SizedBox(height: 12),
+                  if (itemBreakdown == null)
+                    const Text('Dữ liệu mặt hàng / Dispo hiện không khả dụng.')
+                  else if (itemBreakdown.items.isEmpty)
+                    const Text('Không phát sinh mặt hàng trong kỳ.')
+                  else ...[
+                    Text(
+                      'Đóng góp theo Dispo',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 4),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        columns: const [
+                          DataColumn(label: Text('Dispo')),
+                          DataColumn(label: Text('Doanh thu'), numeric: true),
+                          DataColumn(label: Text('% Tỷ trọng doanh thu')),
+                        ],
+                        rows: [
+                          for (final entry in itemBreakdown.dispoTotals.entries)
+                            DataRow(
+                              cells: [
+                                DataCell(Text('Dispo ${entry.key}')),
+                                DataCell(Text(money(entry.value))),
+                                DataCell(
+                                  SizedBox(
+                                    width: 184,
+                                    child: _shareIndicator(
+                                      entry.value,
+                                      totalRevenue,
+                                      const Color(0xff0f2942),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Top mặt hàng',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        columns: const [
+                          DataColumn(label: Text('Mã PLU')),
+                          DataColumn(label: Text('Tên sản phẩm')),
+                          DataColumn(label: Text('Dispo')),
+                          DataColumn(label: Text('Số lượng'), numeric: true),
+                          DataColumn(label: Text('Doanh thu'), numeric: true),
+                          DataColumn(label: Text('% Tỷ trọng doanh thu')),
+                        ],
+                        rows: [
+                          for (final item in itemBreakdown.items.take(10))
+                            DataRow(
+                              cells: [
+                                DataCell(Text(item.plu)),
+                                DataCell(Text(item.name)),
+                                DataCell(Text(item.dispo)),
+                                DataCell(Text(item.quantity.toString())),
+                                DataCell(Text(money(item.revenue))),
+                                DataCell(
+                                  SizedBox(
+                                    width: 184,
+                                    child: _shareIndicator(
+                                      item.revenue,
+                                      totalRevenue,
+                                      const Color(0xffc8102e),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
+            ),
+            Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              children: [
+                MetricCard(
+                  label: 'Mã kệ cảnh báo đỏ',
+                  value: '$red',
+                  icon: Icons.error_outline,
+                  tint: const Color(0xffffe8e7),
+                  detail: 'Cần bổ sung ngay',
+                ),
+                MetricCard(
+                  label: 'Mã kệ sắp hết',
+                  value: '$yellow',
+                  icon: Icons.warning_amber_outlined,
+                  tint: const Color(0xfffff4d7),
+                  detail: 'Mức tồn kho vàng',
+                ),
+                MetricCard(
+                  label: 'Đơn hàng đang về',
+                  value: '${warehouseSent.length + warehouseTransit.length}',
+                  icon: Icons.local_shipping_outlined,
+                  tint: const Color(0xffe7edf4),
+                  detail:
+                      '${warehouseSent.length} gửi kho · ${warehouseTransit.length} đang vận chuyển',
+                ),
+              ],
             ),
           ],
         ),
       );
     },
   );
+}
+
+class _DailyRevenuePoint {
+  const _DailyRevenuePoint(this.date, this.revenue);
+
+  final DateTime date;
+  final double revenue;
+}
+
+class _ItemTotals {
+  _ItemTotals({required this.plu, required this.name, required this.dispo});
+
+  final String plu;
+  final String name;
+  final String dispo;
+  double quantity = 0;
+  double revenue = 0;
+}
+
+class _SalesItemContribution {
+  const _SalesItemContribution({
+    required this.plu,
+    required this.name,
+    required this.dispo,
+    required this.quantity,
+    required this.revenue,
+  });
+
+  final String plu;
+  final String name;
+  final String dispo;
+  final double quantity;
+  final double revenue;
+}
+
+class _SalesBreakdown {
+  const _SalesBreakdown({required this.items, required this.dispoTotals});
+
+  final List<_SalesItemContribution> items;
+  final Map<String, double> dispoTotals;
 }
 
 class ShelfScreen extends ConsumerStatefulWidget {
@@ -187,6 +824,7 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
   final _search = TextEditingController();
   String? _color;
   String? _dispo;
+  bool _tableView = false;
   late Future<List<Json>> _rows;
   List<String> _dispos = [];
 
@@ -327,10 +965,26 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
         child: PageHeading(
           title: 'Tồn kho quầy kệ',
           subtitle: 'Theo dõi mức tồn, màu cảnh báo và hàng đang về kho.',
-          trailing: IconButton(
-            tooltip: 'Làm mới',
-            onPressed: _reload,
-            icon: const Icon(Icons.refresh),
+          trailing: Wrap(
+            spacing: 2,
+            children: [
+              IconButton(
+                tooltip: _tableView
+                    ? 'Chế độ thẻ tồn kho'
+                    : 'Chế độ bảng kê ERP',
+                onPressed: () => setState(() => _tableView = !_tableView),
+                icon: Icon(
+                  _tableView
+                      ? Icons.view_agenda_outlined
+                      : Icons.table_rows_outlined,
+                ),
+              ),
+              IconButton(
+                tooltip: 'Làm mới',
+                onPressed: _reload,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
           ),
         ),
       ),
@@ -408,6 +1062,87 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
             final rows = snapshot.data!;
             if (rows.isEmpty) {
               return const Center(child: Text('Không có dữ liệu tồn kệ.'));
+            }
+            if (_tableView) {
+              return SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  columns: const [
+                    DataColumn(label: Text('Mã PLU')),
+                    DataColumn(label: Text('Tên sản phẩm')),
+                    DataColumn(label: Text('Dispo')),
+                    DataColumn(label: Text('UoM')),
+                    DataColumn(label: Text('Qty/UoM'), numeric: true),
+                    DataColumn(label: Text('Tồn kệ'), numeric: true),
+                    DataColumn(label: Text('Min/Max'), numeric: true),
+                    DataColumn(label: Text('%')),
+                    DataColumn(label: Text('Đang về'), numeric: true),
+                  ],
+                  rows: [
+                    for (final row in rows)
+                      DataRow(
+                        cells: [
+                          DataCell(Text(textOf(row, 'plu'))),
+                          DataCell(
+                            Text(
+                              textOf(row, 'name', textOf(row, 'product_name')),
+                            ),
+                          ),
+                          DataCell(Text(textOf(row, 'dispo_code'))),
+                          DataCell(Text(textOf(row, 'uom'))),
+                          DataCell(
+                            Text(numberOf(row, 'qty_per_uom', 1).toString()),
+                          ),
+                          DataCell(
+                            Text(numberOf(row, 'current_qty').toString()),
+                          ),
+                          DataCell(
+                            Text(
+                              '${numberOf(row, 'min_qty')} / ${numberOf(row, 'max_qty')}',
+                            ),
+                          ),
+                          DataCell(
+                            SizedBox(
+                              width: 132,
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: ShelfStockBar(
+                                      currentQty: numberOf(row, 'current_qty'),
+                                      maxQty: numberOf(row, 'max_qty'),
+                                      minQty: numberOf(row, 'min_qty'),
+                                      inTransitQty: numberOf(
+                                        row,
+                                        'in_transit_qty',
+                                      ),
+                                      qtyPerUom: numberOf(
+                                        row,
+                                        'qty_per_uom',
+                                        1,
+                                      ),
+                                      uom: textOf(row, 'uom'),
+                                      status: textOf(row, 'status_color'),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    numberOf(row, 'max_qty') <= 0
+                                        ? '—'
+                                        : '${(numberOf(row, 'current_qty') / numberOf(row, 'max_qty') * 100).round()}%',
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          DataCell(
+                            Text(numberOf(row, 'in_transit_qty').toString()),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              );
             }
             return ListView.separated(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),

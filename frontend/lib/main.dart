@@ -7,6 +7,7 @@ import 'screens/admin_screens.dart';
 import 'screens/auth_screens.dart';
 import 'screens/ms_screens.dart';
 import 'screens/portal.dart';
+import 'screens/reconciliation_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -45,6 +46,10 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const MsDashboardScreen(),
           ),
           GoRoute(path: '/pos', builder: (context, state) => const PosScreen()),
+          GoRoute(
+            path: '/reconciliation',
+            builder: (context, state) => const StoreCashRegisterScreen(),
+          ),
           GoRoute(
             path: '/shelf',
             builder: (context, state) => const ShelfScreen(),
@@ -92,38 +97,45 @@ class MaxidiApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final router = ref.watch(routerProvider);
-    const seed = Color(0xff08766e);
+    const navy = Color(0xff0f2942);
+    const red = Color(0xffc8102e);
+    const border = Color(0xffe2e8f0);
     return MaterialApp.router(
       title: 'MAXIDI Smart Store',
       debugShowCheckedModeBanner: false,
       routerConfig: router,
+      builder: (context, child) => DefaultTextStyle.merge(
+        style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+        child: child ?? const SizedBox.shrink(),
+      ),
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          primary: const Color(0xff075e58),
-          secondary: const Color(0xffed8a24),
-          surface: const Color(0xfff8faf9),
+          seedColor: navy,
+          primary: navy,
+          secondary: red,
+          error: const Color(0xffb42318),
+          surface: Colors.white,
         ),
-        scaffoldBackgroundColor: const Color(0xfff5f8f7),
+        scaffoldBackgroundColor: const Color(0xfff8fafc),
         cardTheme: CardThemeData(
           elevation: 0,
           color: Colors.white,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(18),
-            side: const BorderSide(color: Color(0xffe7eeeb)),
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: border),
           ),
         ),
         inputDecorationTheme: InputDecorationTheme(
           filled: true,
           fillColor: Colors.white,
           border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: Color(0xffdce7e3)),
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: border),
           ),
           enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: Color(0xffdce7e3)),
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: border),
           ),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 14,
@@ -131,7 +143,7 @@ class MaxidiApp extends ConsumerWidget {
           ),
         ),
         appBarTheme: const AppBarTheme(
-          backgroundColor: Color(0xfff5f8f7),
+          backgroundColor: Color(0xfff8fafc),
           surfaceTintColor: Colors.transparent,
         ),
       ),

@@ -10,15 +10,20 @@ class PortalShell extends ConsumerWidget {
   final Widget child;
 
   static const _msItems = <_NavItem>[
-    _NavItem('Tổng quan', '/dashboard', Icons.space_dashboard_outlined),
+    _NavItem('Doanh thu', '/dashboard', Icons.query_stats_outlined),
     _NavItem('Bán hàng POS', '/pos', Icons.point_of_sale_outlined),
-    _NavItem('Tồn quầy kệ', '/shelf', Icons.inventory_2_outlined),
-    _NavItem('Đơn kho', '/inbound', Icons.local_shipping_outlined),
+    _NavItem('Kết ca & đối soát', '/reconciliation', Icons.fact_check_outlined),
+    _NavItem('Tồn kệ ERP', '/shelf', Icons.inventory_2_outlined),
+    _NavItem('Dự báo & đơn kho', '/inbound', Icons.local_shipping_outlined),
     _NavItem('Kiểm kê AI', '/audit', Icons.photo_camera_outlined),
   ];
 
   static const _adminItems = <_NavItem>[
-    _NavItem('Doanh thu', '/admin/revenue', Icons.query_stats_outlined),
+    _NavItem(
+      'Tổng quan doanh thu',
+      '/admin/revenue',
+      Icons.query_stats_outlined,
+    ),
     _NavItem('Cửa hàng & TK', '/admin/accounts', Icons.storefront_outlined),
     _NavItem('Sản phẩm & Dispo', '/admin/catalog', Icons.category_outlined),
     _NavItem('Đơn & thiếu hàng', '/admin/orders', Icons.assignment_outlined),
@@ -30,18 +35,27 @@ class PortalShell extends ConsumerWidget {
     final items = auth.role == 'ADMIN' ? _adminItems : _msItems;
     final path = GoRouterState.of(context).uri.path;
     final selected = items.indexWhere((item) => item.path == path);
-    final index = selected < 0 ? 0 : selected;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 840;
+        final mobileItems = auth.role == 'ADMIN'
+            ? items
+            : <_NavItem>[
+                _msItems[0],
+                _msItems[1],
+                _msItems[2],
+                const _NavItem('Thêm', '/more', Icons.more_horiz),
+              ];
+        final mobileIndex = selected >= 0 && selected < 3 ? selected : 3;
         return Scaffold(
           body: Row(
             children: [
               if (wide)
                 NavigationRail(
-                  selectedIndex: index,
+                  selectedIndex: selected < 0 ? 0 : selected,
                   labelType: NavigationRailLabelType.all,
+                  backgroundColor: const Color(0xfff1f5f9),
                   leading: Padding(
                     padding: const EdgeInsets.fromLTRB(8, 24, 8, 28),
                     child: Column(
@@ -98,16 +112,42 @@ class PortalShell extends ConsumerWidget {
           bottomNavigationBar: wide
               ? null
               : NavigationBar(
-                  selectedIndex: index,
+                  selectedIndex: auth.role == 'ADMIN'
+                      ? (selected < 0 ? 0 : selected)
+                      : mobileIndex,
                   destinations: [
-                    for (final item in items)
+                    for (final item in mobileItems)
                       NavigationDestination(
                         icon: Icon(item.icon),
                         label: item.label,
                       ),
                   ],
-                  onDestinationSelected: (value) =>
-                      context.go(items[value].path),
+                  onDestinationSelected: (value) {
+                    if (auth.role != 'ADMIN' && value == 3) {
+                      showModalBottomSheet<void>(
+                        context: context,
+                        builder: (sheetContext) => SafeArea(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final item in _msItems.skip(3))
+                                ListTile(
+                                  leading: Icon(item.icon),
+                                  title: Text(item.label),
+                                  onTap: () {
+                                    Navigator.pop(sheetContext);
+                                    context.go(item.path);
+                                  },
+                                ),
+                              const SizedBox(height: 8),
+                            ],
+                          ),
+                        ),
+                      );
+                    } else {
+                      context.go(mobileItems[value].path);
+                    }
+                  },
                 ),
         );
       },
