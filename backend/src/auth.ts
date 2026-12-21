@@ -8,7 +8,7 @@ import { HttpError } from "./errors";
 
 export interface Principal {
   id: string;
-  role: "ADMIN" | "MS";
+  role: "ADMIN" | "MS" | "POS";
   storeId: string | null;
   sessionId: string;
   tokenUse: "access" | "refresh";
@@ -51,7 +51,7 @@ function verifyToken(token: string, secret: string): Principal {
   if (
     typeof payload.sub !== "string"
     || typeof payload.sid !== "string"
-    || (payload.role !== "ADMIN" && payload.role !== "MS")
+    || (payload.role !== "ADMIN" && payload.role !== "MS" && payload.role !== "POS")
     || (payload.token_use !== "access" && payload.token_use !== "refresh")
     || (payload.store_id !== null && typeof payload.store_id !== "string")
   ) {
@@ -66,7 +66,7 @@ function verifyToken(token: string, secret: string): Principal {
   };
 }
 
-export function issueTokenPair(user: { id: string; role: "ADMIN" | "MS"; store_id: string | null }, sessionId: string) {
+export function issueTokenPair(user: { id: string; role: "ADMIN" | "MS" | "POS"; store_id: string | null }, sessionId: string) {
   const principal: Principal = {
     id: user.id,
     role: user.role,
@@ -126,6 +126,14 @@ export function requireMS(request: Request, _response: Response, next: NextFunct
   next();
 }
 
+export function requireStoreRole(request: Request, _response: Response, next: NextFunction) {
+  if ((request.principal?.role !== "MS" && request.principal?.role !== "POS") || !request.principal.storeId) {
+    next(new HttpError(403, "Store account access required", "FORBIDDEN"));
+    return;
+  }
+  next();
+}
+
 export async function authenticateRefreshToken(database: Database, token: string) {
   const principal = verifyToken(token, config.JWT_REFRESH_SECRET);
   if (principal.tokenUse !== "refresh") {
@@ -134,7 +142,7 @@ export async function authenticateRefreshToken(database: Database, token: string
   const result = await database.query<{
     id: string;
     user_id: string;
-    role: "ADMIN" | "MS";
+    role: "ADMIN" | "MS" | "POS";
     store_id: string | null;
     refresh_token_hash: string;
   }>(
@@ -163,7 +171,7 @@ export function refreshTokenHash(token: string): string {
   return hashToken(token);
 }
 
-export async function createSession(database: Database, user: { id: string; role: "ADMIN" | "MS"; store_id: string | null }, deviceInfo: string | null) {
+export async function createSession(database: Database, user: { id: string; role: "ADMIN" | "MS" | "POS"; store_id: string | null }, deviceInfo: string | null) {
   const sessionId = randomUUID();
   const pair = issueTokenPair(user, sessionId);
   await database.query(

@@ -9,6 +9,11 @@ import { createMSRouter } from "./ms-routes";
 import { createCVRouter } from "./cv-routes";
 import { config } from "./config";
 import { requireAuth } from "./auth";
+import { createPosRouter } from "./pos-routes";
+import { createSalesReportRouter } from "./sales-report-routes";
+import { createStoreRouter } from "./store-routes";
+import { createTransferRouter } from "./transfer-routes";
+import { createGoodsIssueRouter } from "./goods-issue-routes";
 
 export function createApp(database: Database) {
   const app = express();
@@ -27,6 +32,11 @@ export function createApp(database: Database) {
   });
   app.use("/api/auth", createAuthRouter(database));
   app.use("/api/admin", requireAuth(database), createAdminRouter(database));
+  app.use("/api/pos", requireAuth(database), createPosRouter(database));
+  app.use("/api/stores", requireAuth(database), createStoreRouter(database));
+  app.use("/api/transfers", requireAuth(database), createTransferRouter(database));
+  app.use("/api/goods-issues", requireAuth(database), createGoodsIssueRouter(database));
+  app.use("/api/ms/sales-report", createSalesReportRouter(database));
   app.use("/api/ms", requireAuth(database), createMSRouter(database));
   app.use("/api/cv", createCVRouter(database));
   app.use(notFoundHandler);

@@ -16,6 +16,7 @@ import {
 } from "./auth";
 import { config } from "./config";
 import { parse } from "./validation";
+import { openDailyRegister } from "./pos-services";
 
 const loginSchema = z.object({
   username: z.string().trim().min(1).max(255),
@@ -39,13 +40,18 @@ export function createAuthRouter(database: Database) {
       username: string;
       email: string;
       full_name: string;
-      role: "ADMIN" | "MS";
+      role: "ADMIN" | "MS" | "POS";
       store_id: string | null;
+      store_code: string | null;
+      store_name: string | null;
       password_hash: string;
     }>(
-      `SELECT id, username, email, full_name, role, store_id, password_hash
-       FROM users
-       WHERE (username = $1 OR email = $1) AND is_active = TRUE`,
+      `SELECT account.id, account.username, account.email, account.full_name,
+              account.role, account.store_id, store.store_code, store.store_name,
+              account.password_hash
+       FROM users AS account
+       LEFT JOIN stores AS store ON store.id = account.store_id
+       WHERE (account.username = $1 OR account.email = $1) AND account.is_active = TRUE`,
       [body.username],
     );
     const user = result.rows[0];
@@ -53,6 +59,9 @@ export function createAuthRouter(database: Database) {
       throw new HttpError(401, "Invalid username or password", "INVALID_CREDENTIALS");
     }
     const session = await createSession(database, user, request.header("user-agent")?.slice(0, 500) ?? null);
+    if ((user.role === "MS" || user.role === "POS") && user.store_id) {
+      await openDailyRegister(database, user.store_id, user.id);
+    }
     response.status(200).json({
       access_token: session.accessToken,
       refresh_token: session.refreshToken,
@@ -64,6 +73,8 @@ export function createAuthRouter(database: Database) {
         full_name: user.full_name,
         role: user.role,
         store_id: user.store_id,
+        store_code: user.store_code,
+        store_name: user.store_name,
       },
     });
   });
@@ -100,8 +111,12 @@ export function createAuthRouter(database: Database) {
 
   router.get("/me", requireAuth(database), async (request, response) => {
     const result = await database.query(
-      `SELECT id, username, email, full_name, role, store_id, is_active, created_at
-       FROM users WHERE id = $1 AND is_active = TRUE`,
+      `SELECT account.id, account.username, account.email, account.full_name,
+              account.role, account.store_id, store.store_code, store.store_name,
+              account.is_active, account.created_at
+       FROM users AS account
+       LEFT JOIN stores AS store ON store.id = account.store_id
+       WHERE account.id = $1 AND account.is_active = TRUE`,
       [request.principal!.id],
     );
     if (!result.rows[0]) throw new HttpError(404, "Account not found", "NOT_FOUND");

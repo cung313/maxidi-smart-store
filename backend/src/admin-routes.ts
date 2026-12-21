@@ -11,9 +11,14 @@ const storeSchema = z.object({
   store_code: z.string().trim().min(1).max(20),
   store_name: z.string().trim().min(1),
   address: z.string().trim().max(2000).nullable().optional(),
+  latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  longitude: z.number().finite().min(-180).max(180).nullable().optional(),
+  region: z.string().trim().max(100).nullable().optional(),
+  is_warehouse: z.boolean().optional(),
 });
 const msAccountSchema = z.object({
   store_id: uuidSchema,
+  role: z.enum(["MS", "POS"]).default("MS"),
   username: z.string().trim().min(1).max(60),
   email: z.string().trim().email().max(255),
   full_name: z.string().trim().min(1),
@@ -48,6 +53,9 @@ const warehouseOrderStatusSchema = z.object({
   status: z.enum(["APPROVED", "IN_TRANSIT"]),
 });
 const activeSchema = z.object({ is_active: z.boolean() });
+const productPriceSchema = z.object({
+  selling_price: z.number().finite().min(0).nullable(),
+});
 
 function queryString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -78,36 +86,41 @@ export function createAdminRouter(database: Database) {
   router.post("/stores", async (request, response) => {
     const body = parse(storeSchema, request.body);
     const result = await database.query(
-      `INSERT INTO stores (store_code, store_name, address)
-       VALUES ($1, $2, $3)
-       RETURNING id, store_code, store_name, address, is_active, created_at`,
-      [body.store_code, body.store_name, body.address ?? null],
+      `INSERT INTO stores
+         (store_code, store_name, address, latitude, longitude, region, is_warehouse)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, store_code, store_name, address, latitude, longitude, region,
+                 is_warehouse, is_active, created_at`,
+      [
+        body.store_code, body.store_name, body.address ?? null, body.latitude ?? null,
+        body.longitude ?? null, body.region ?? null, body.is_warehouse ?? false,
+      ],
     );
     response.status(201).json(result.rows[0]);
   });
 
   router.patch("/stores/:storeId", async (request, response) => {
     const storeId = parse(uuidSchema, request.params.storeId);
-    const body = parse(
-      storeSchema.partial().extend({ is_active: z.boolean().optional() }),
-      request.body,
-    );
+    const body = parse(storeSchema.partial().extend({ is_active: z.boolean().optional() }), request.body);
+    const fields = [
+      "store_code", "store_name", "address", "latitude", "longitude",
+      "region", "is_warehouse", "is_active",
+    ] as const;
+    const assignments: string[] = [];
+    const values: unknown[] = [storeId];
+    for (const field of fields) {
+      if (body[field] !== undefined) {
+        values.push(body[field]);
+        assignments.push(`${field} = $${values.length}`);
+      }
+    }
+    if (!assignments.length) throw new HttpError(400, "Provide at least one store field", "VALIDATION_ERROR");
     const result = await database.query(
-      `UPDATE stores SET
-         store_code = COALESCE($2, store_code),
-         store_name = COALESCE($3, store_name),
-         address = CASE WHEN $4::BOOLEAN THEN $5 ELSE address END,
-         is_active = COALESCE($6, is_active)
+      `UPDATE stores SET ${assignments.join(", ")}
        WHERE id = $1
-       RETURNING id, store_code, store_name, address, is_active, created_at`,
-      [
-        storeId,
-        body.store_code ?? null,
-        body.store_name ?? null,
-        body.address !== undefined,
-        body.address ?? null,
-        body.is_active ?? null,
-      ],
+       RETURNING id, store_code, store_name, address, latitude, longitude, region,
+                 is_warehouse, is_active, created_at`,
+      values,
     );
     if (!result.rows[0]) throw new HttpError(404, "Store not found", "NOT_FOUND");
     response.json(result.rows[0]);
@@ -137,10 +150,10 @@ export function createAdminRouter(database: Database) {
     const passwordHash = await hashPassword(body.password);
     const result = await database.query(
       `INSERT INTO users (store_id, username, email, password_hash, full_name, role)
-       SELECT store.id, $2, $3, $4, $5, 'MS'
+       SELECT store.id, $2, $3, $4, $5, $6
        FROM stores AS store WHERE store.id = $1 AND store.is_active = TRUE
        RETURNING id, store_id, username, email, full_name, role, is_active, created_at`,
-      [body.store_id, body.username, body.email, passwordHash, body.full_name],
+      [body.store_id, body.username, body.email, passwordHash, body.full_name, body.role],
     );
     if (!result.rows[0]) throw new HttpError(404, "Active store not found", "NOT_FOUND");
     response.status(201).json(result.rows[0]);
@@ -151,11 +164,11 @@ export function createAdminRouter(database: Database) {
     const body = parse(activeSchema, request.body);
     const result = await database.query(
       `UPDATE users SET is_active = $2, updated_at = NOW()
-       WHERE id = $1 AND role = 'MS'
+       WHERE id = $1 AND role IN ('MS', 'POS')
        RETURNING id, username, email, full_name, role, store_id, is_active`,
       [userId, body.is_active],
     );
-    if (!result.rows[0]) throw new HttpError(404, "MS account not found", "NOT_FOUND");
+    if (!result.rows[0]) throw new HttpError(404, "Store account not found", "NOT_FOUND");
     if (!body.is_active) {
       await database.query(
         "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
@@ -171,7 +184,7 @@ export function createAdminRouter(database: Database) {
     const passwordHash = await hashPassword(body.password);
     const result = await database.query(
       `UPDATE users SET password_hash = $2, updated_at = NOW()
-       WHERE id = $1 AND role = 'MS' RETURNING id`,
+       WHERE id = $1 AND role IN ('MS', 'POS') RETURNING id`,
       [userId, passwordHash],
     );
     if (!result.rowCount) throw new HttpError(404, "MS account not found", "NOT_FOUND");
@@ -273,6 +286,18 @@ export function createAdminRouter(database: Database) {
     const result = await database.query(
       `UPDATE products SET ${assignments.join(", ")} WHERE id = $1 RETURNING *`,
       values,
+    );
+    if (!result.rows[0]) throw new HttpError(404, "Product not found", "NOT_FOUND");
+    response.json(result.rows[0]);
+  });
+
+  router.patch("/products/:plu/price", async (request, response) => {
+    const plu = parse(z.string().trim().min(1).max(20), request.params.plu);
+    const body = parse(productPriceSchema, request.body);
+    const result = await database.query(
+      `UPDATE products SET selling_price = $2, updated_at = NOW()
+       WHERE plu = $1 RETURNING id, plu, name, selling_price, vat_rate`,
+      [plu, body.selling_price],
     );
     if (!result.rows[0]) throw new HttpError(404, "Product not found", "NOT_FOUND");
     response.json(result.rows[0]);

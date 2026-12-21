@@ -1221,14 +1221,14 @@ Color _statusColor(String status) => switch (status) {
 
 Color _statusTint(String status) => _statusColor(status).withValues(alpha: .13);
 
-class PosScreen extends ConsumerStatefulWidget {
-  const PosScreen({super.key});
+class LegacyPosScreen extends ConsumerStatefulWidget {
+  const LegacyPosScreen({super.key});
 
   @override
-  ConsumerState<PosScreen> createState() => _PosScreenState();
+  ConsumerState<LegacyPosScreen> createState() => _LegacyPosScreenState();
 }
 
-class _PosScreenState extends ConsumerState<PosScreen> {
+class _LegacyPosScreenState extends ConsumerState<LegacyPosScreen> {
   static const _bankId = String.fromEnvironment('VIETQR_BANK_ID');
   static const _accountNo = String.fromEnvironment('VIETQR_ACCOUNT_NO');
   static const _accountName = String.fromEnvironment('VIETQR_ACCOUNT_NAME');

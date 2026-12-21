@@ -1,6 +1,6 @@
 # MAXIDI Smart Store & POS
 
-- Hệ thống chỉ có quyền ADMIN và MS; mỗi MS là một cửa hàng. Không có nhà cung cấp.
+- Hệ thống có quyền ADMIN, MS và POS; MS/POS là tài khoản theo cửa hàng. Không có nhà cung cấp.
 - Đặt hàng từ Kho tổng theo Dispo. `lead_time_days` mặc định là 2; Dispo 19 là 4 ngày.
 - Backend: Node.js + TypeScript + Express + `pg`, kết nối Neon PostgreSQL.
 - Khi bán hàng hoặc nhận hàng, luôn dùng `BEGIN`/`COMMIT`/`ROLLBACK` và `SELECT ... FOR UPDATE`.

@@ -7,8 +7,10 @@ import 'screens/admin_screens.dart';
 import 'screens/ai_shelf_audit_screen.dart';
 import 'screens/auth_screens.dart';
 import 'screens/ms_screens.dart';
+import 'screens/pos_screen.dart';
 import 'screens/portal.dart';
 import 'screens/reconciliation_screen.dart';
+import 'screens/store_operations_screens.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -26,13 +28,22 @@ final routerProvider = Provider<GoRouter>((ref) {
       final isPublic = path == '/login' || path == '/forgot-password';
       if (!auth.isAuthenticated) return isPublic ? null : '/login';
 
-      final home = auth.role == 'ADMIN' ? '/admin/revenue' : '/dashboard';
+      final home = switch (auth.role) {
+        'ADMIN' => '/admin/revenue',
+        'POS' => '/pos',
+        _ => '/dashboard',
+      };
       if (isPublic || path == '/') return home;
       final isAdminPath = path.startsWith('/admin/');
-      if (auth.role == 'ADMIN' && !isAdminPath && path != '/shelf-audit') {
+      const sharedOperations = {'/sales-report', '/stores-map', '/write-offs'};
+      if (auth.role == 'ADMIN' &&
+          !isAdminPath &&
+          path != '/shelf-audit' &&
+          !sharedOperations.contains(path)) {
         return home;
       }
-      if (auth.role == 'MS' && isAdminPath) return home;
+      if (auth.role != 'ADMIN' && isAdminPath) return home;
+      if (auth.role == 'POS' && path != '/pos') return home;
       return null;
     },
     routes: [
@@ -70,6 +81,18 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const AiShelfAuditScreen(),
           ),
           GoRoute(
+            path: '/sales-report',
+            builder: (context, state) => const SalesReportScreen(),
+          ),
+          GoRoute(
+            path: '/stores-map',
+            builder: (context, state) => const StoresMapScreen(),
+          ),
+          GoRoute(
+            path: '/write-offs',
+            builder: (context, state) => const GoodsIssueScreen(),
+          ),
+          GoRoute(
             path: '/admin/revenue',
             builder: (context, state) => const AdminRevenueScreen(),
           ),
@@ -82,6 +105,10 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const AdminCatalogScreen(),
           ),
           GoRoute(
+            path: '/admin/prices',
+            builder: (context, state) => const RetailPriceScreen(),
+          ),
+          GoRoute(
             path: '/admin/orders',
             builder: (context, state) => const AdminOrdersScreen(),
           ),
@@ -89,8 +116,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/',
-        redirect: (context, state) =>
-            auth.role == 'ADMIN' ? '/admin/revenue' : '/dashboard',
+        redirect: (context, state) => switch (auth.role) {
+          'ADMIN' => '/admin/revenue',
+          'POS' => '/pos',
+          _ => '/dashboard',
+        },
       ),
     ],
   );

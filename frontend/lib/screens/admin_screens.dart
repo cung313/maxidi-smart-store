@@ -539,63 +539,138 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
 
   void _reload() => setState(() => _data = _load());
 
-  Future<void> _createStore() async {
-    final code = TextEditingController();
-    final name = TextEditingController();
-    final address = TextEditingController();
+  Future<void> _createStore() => _showStoreDialog();
+
+  Future<void> _editStore(Json store) => _showStoreDialog(store);
+
+  Future<void> _showStoreDialog([Json? store]) async {
+    final editing = store != null;
+    final code = TextEditingController(text: textOf(store ?? {}, 'store_code'));
+    final name = TextEditingController(text: textOf(store ?? {}, 'store_name'));
+    final address = TextEditingController(text: textOf(store ?? {}, 'address'));
+    final latitude = TextEditingController(
+      text: textOf(store ?? {}, 'latitude'),
+    );
+    final longitude = TextEditingController(
+      text: textOf(store ?? {}, 'longitude'),
+    );
+    final region = TextEditingController(text: textOf(store ?? {}, 'region'));
+    var isWarehouse = store?['is_warehouse'] == true;
     final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Tạo cửa hàng MS'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: code,
-              decoration: const InputDecoration(labelText: 'Mã cửa hàng'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: name,
-              decoration: const InputDecoration(labelText: 'Tên cửa hàng'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: address,
-              decoration: const InputDecoration(
-                labelText: 'Địa chỉ (không bắt buộc)',
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text(editing ? 'Chỉnh sửa cửa hàng' : 'Tạo cửa hàng MS'),
+            content: SizedBox(
+              width: 460,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: code,
+                      decoration: const InputDecoration(
+                        labelText: 'Mã cửa hàng',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: name,
+                      decoration: const InputDecoration(
+                        labelText: 'Tên cửa hàng',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: address,
+                      decoration: const InputDecoration(labelText: 'Địa chỉ'),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: latitude,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'Vĩ độ',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: longitude,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'Kinh độ',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: region,
+                      decoration: const InputDecoration(labelText: 'Khu vực'),
+                    ),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: isWarehouse,
+                      title: const Text('Đây là kho trung tâm'),
+                      onChanged: (value) =>
+                          setDialogState(() => isWarehouse = value ?? false),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Hủy'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Hủy'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(editing ? 'Lưu thay đổi' : 'Tạo'),
+              ),
+            ],
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Tạo'),
-          ),
-        ],
-      ),
+        );
+      },
     );
     if (saved == true && mounted) {
       try {
-        await ref
-            .read(apiClientProvider)
-            .dio
-            .post<Json>(
-              '/api/admin/stores',
-              data: {
-                'store_code': code.text.trim(),
-                'store_name': name.text.trim(),
-                if (address.text.trim().isNotEmpty)
-                  'address': address.text.trim(),
-              },
-            );
+        final payload = {
+          'store_code': code.text.trim(),
+          'store_name': name.text.trim(),
+          'address': address.text.trim().isEmpty ? null : address.text.trim(),
+          'latitude': double.tryParse(latitude.text.trim()),
+          'longitude': double.tryParse(longitude.text.trim()),
+          'region': region.text.trim().isEmpty ? null : region.text.trim(),
+          'is_warehouse': isWarehouse,
+        };
+        final api = ref.read(apiClientProvider).dio;
+        if (editing) {
+          await api.patch<Json>(
+            '/api/admin/stores/${textOf(store, 'id')}',
+            data: payload,
+          );
+        } else {
+          await api.post<Json>('/api/admin/stores', data: payload);
+        }
         if (mounted) {
-          _adminNotice(context, 'Đã tạo cửa hàng.');
+          _adminNotice(
+            context,
+            editing ? 'Đã cập nhật cửa hàng.' : 'Đã tạo cửa hàng.',
+          );
           _reload();
         }
       } on DioException catch (error) {
@@ -605,9 +680,12 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
     code.dispose();
     name.dispose();
     address.dispose();
+    latitude.dispose();
+    longitude.dispose();
+    region.dispose();
   }
 
-  Future<void> _createAccount(List<Json> stores) async {
+  Future<void> _createAccount(List<Json> stores, {required String role}) async {
     late final List<Json> existingUsers;
     try {
       final response = await ref
@@ -628,7 +706,8 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
         .where(
           (store) =>
               store['is_active'] != false &&
-              !occupiedStoreIds.contains(textOf(store, 'id')),
+              (role == 'POS' ||
+                  !occupiedStoreIds.contains(textOf(store, 'id'))),
         )
         .toList();
     final username = TextEditingController();
@@ -640,13 +719,18 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: const Text('Tạo tài khoản MS'),
+          title: Text('Tạo tài khoản $role'),
           content: SizedBox(
             width: 460,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  InputDecorator(
+                    decoration: const InputDecoration(labelText: 'Vai trò'),
+                    child: Text(role),
+                  ),
+                  const SizedBox(height: 10),
                   DropdownButtonFormField<String>(
                     initialValue: storeId,
                     decoration: const InputDecoration(labelText: 'Cửa hàng'),
@@ -719,6 +803,7 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
               '/api/admin/users',
               data: {
                 'store_id': storeId,
+                'role': role,
                 'username': username.text.trim(),
                 'email': email.text.trim(),
                 'full_name': fullName.text.trim(),
@@ -788,9 +873,14 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
                   label: const Text('Tạo cửa hàng'),
                 ),
                 FilledButton.icon(
-                  onPressed: () => _createAccount(stores),
+                  onPressed: () => _createAccount(stores, role: 'MS'),
                   icon: const Icon(Icons.person_add_alt),
                   label: const Text('Tạo tài khoản MS'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _createAccount(stores, role: 'POS'),
+                  icon: const Icon(Icons.point_of_sale_outlined),
+                  label: const Text('Tạo tài khoản POS'),
                 ),
               ],
             ),
@@ -827,27 +917,44 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
                 subtitle: Text(
                   '${textOf(store, 'address', 'Chưa có địa chỉ')} · ${numberOf(store, 'user_count').toInt()} tài khoản',
                 ),
-                trailing: Chip(
-                  label: Text(
-                    store['is_active'] == true ? 'Hoạt động' : 'Đã khóa',
-                  ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (store['is_warehouse'] == true)
+                      const Padding(
+                        padding: EdgeInsets.only(right: 6),
+                        child: Chip(label: Text('Kho trung tâm')),
+                      ),
+                    Chip(
+                      label: Text(
+                        store['is_active'] == true ? 'Hoạt động' : 'Đã khóa',
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Chỉnh sửa cửa hàng',
+                      onPressed: () => _editStore(store),
+                      icon: const Icon(Icons.edit_outlined),
+                    ),
+                  ],
                 ),
               ),
             ),
           const SizedBox(height: 18),
           Text(
-            'Tài khoản MS (${users.length})',
+            'Tài khoản cửa hàng (${users.where((row) => row['role'] == 'MS' || row['role'] == 'POS').length})',
             style: Theme.of(context).textTheme.titleLarge,
           ),
           const SizedBox(height: 8),
-          for (final user in users.where((row) => row['role'] == 'MS'))
+          for (final user in users.where(
+            (row) => row['role'] == 'MS' || row['role'] == 'POS',
+          ))
             Card(
               child: ListTile(
                 leading: CircleAvatar(
                   child: Text(textOf(user, 'username', '?').characters.first),
                 ),
                 title: Text(
-                  '${textOf(user, 'full_name')} · ${textOf(user, 'username')}',
+                  '${textOf(user, 'role')} · ${textOf(user, 'full_name')} · ${textOf(user, 'username')}',
                 ),
                 subtitle: Text(
                   '${textOf(user, 'email')} · ${textOf(user, 'store_code')} ${textOf(user, 'store_name')}',

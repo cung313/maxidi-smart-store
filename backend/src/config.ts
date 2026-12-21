@@ -15,6 +15,9 @@ const configSchema = z.object({
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_USER: z.string().optional().or(z.literal("")),
   SMTP_PASSWORD: z.string().optional().or(z.literal("")),
+  VIETQR_BANK_BIN: z.string().optional().or(z.literal("")),
+  VIETQR_ACCOUNT_NO: z.string().optional().or(z.literal("")),
+  VIETQR_ACCOUNT_NAME: z.string().optional().or(z.literal("")),
 });
 
 export const config = configSchema.parse(process.env);

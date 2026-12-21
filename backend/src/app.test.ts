@@ -1,6 +1,7 @@
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import bcrypt from "bcryptjs";
+import ExcelJS from "exceljs";
 import type { Database } from "./db";
 import { createApp } from "./app";
 
@@ -20,6 +21,14 @@ const ms = {
   role: "MS" as const,
   store_id: "ef8f6a8a-99e4-4b6f-8f3a-6cf4bba37710",
 };
+const pos = {
+  id: "c46a5a55-3714-4ca9-8a24-6e9a80ec88b0",
+  username: "pos001",
+  email: "pos001@maxidi.example",
+  full_name: "POS Cashier",
+  role: "POS" as const,
+  store_id: ms.store_id,
+};
 
 describe("authentication and role boundaries", () => {
   let app: ReturnType<typeof createApp>;
@@ -33,6 +42,61 @@ describe("authentication and role boundaries", () => {
   beforeEach(() => {
     orderStatus = "PENDING";
     transactionQuery = vi.fn(async (text: string, values?: unknown[]) => {
+      if (text.includes("SELECT product.id AS product_id")) {
+        return {
+          rows: [{
+            product_id: forecastProductId,
+            plu: "0123",
+            name: "Product 123",
+            current_qty: "5",
+            selling_price: "10500",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("INSERT INTO pos_transactions")) {
+        return {
+          rows: [{ id: "8a23c8a9-6597-4e16-a4cc-b83e8bc56134", created_at: new Date() }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("FROM pos_transactions WHERE id = $1 AND store_id = $2 FOR UPDATE")) {
+        return {
+          rows: [{
+            id: "8a23c8a9-6597-4e16-a4cc-b83e8bc56134",
+            store_id: pos.store_id,
+            payment_method: "CASH",
+            payment_status: "PAID",
+            created_at: new Date(),
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("FROM pos_transaction_items") && text.includes("FOR UPDATE")) {
+        return {
+          rows: [{
+            id: "de9dbb16-277e-4d35-9f88-6c8c42f5e883",
+            product_id: forecastProductId,
+            plu: "0123",
+            qty: "1",
+            refunded_qty: "0",
+            line_total: "10500",
+            discount_amount: "0",
+            refunded_amount: "0",
+            refunded_discount_amount: "0",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("SELECT current_qty FROM store_shelf_inventory")) {
+        return { rows: [{ current_qty: "4" }], rowCount: 1 };
+      }
+      if (text.includes("SELECT id FROM store_cash_registers")) {
+        return { rows: [{ id: "b5a156a4-07a8-424f-8795-08ac26fce423" }], rowCount: 1 };
+      }
+      if (text.includes("UPDATE store_shelf_inventory")) {
+        return { rows: [{ current_qty: "4" }], rowCount: 1 };
+      }
       if (text.includes("WITH source AS")) {
         const source = JSON.parse(String(values?.[0])) as Array<Record<string, unknown>>;
         return {
@@ -76,7 +140,13 @@ describe("authentication and role boundaries", () => {
         };
       }
       if (text.includes("FROM users") && text.includes("password_hash")) {
-        const user = values?.[0] === "admin" ? admin : values?.[0] === "ms001" ? ms : null;
+        const user = values?.[0] === "admin"
+          ? admin
+          : values?.[0] === "ms001"
+          ? ms
+          : values?.[0] === "pos001"
+          ? pos
+          : null;
         return {
           rows: user ? [{ ...user, password_hash: adminHash }] : [],
           rowCount: user ? 1 : 0,
@@ -136,6 +206,99 @@ describe("authentication and role boundaries", () => {
       .get("/api/ms/products")
       .set("Authorization", `Bearer ${token}`);
     expect(msResponse.status).toBe(200);
+  });
+
+  it("allows store-scoped POS login and posts a rounded cash checkout transactionally", async () => {
+    const login = await request(app).post("/api/auth/login").send({
+      username: "pos001",
+      password: "correct-password",
+    });
+    expect(login.status).toBe(200);
+    expect(login.body.user.role).toBe("POS");
+    const response = await request(app)
+      .post("/api/pos/checkout")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({
+        payment_method: "CASH",
+        cash_received: 11000,
+        items: [{ product_id: forecastProductId, qty: 1 }],
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({
+      payment_status: "PAID",
+      totalAmount: 11000,
+      vatAmount: 778,
+      change_amount: 0,
+    });
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("FOR UPDATE OF stock, product"),
+      [pos.store_id, [forecastProductId]],
+    );
+    expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("supports partial POS refunds while restoring inventory in the transaction", async () => {
+    const login = await request(app).post("/api/auth/login").send({
+      username: "pos001",
+      password: "correct-password",
+    });
+    const transactionId = "8a23c8a9-6597-4e16-a4cc-b83e8bc56134";
+    const response = await request(app)
+      .post(`/api/pos/transactions/${transactionId}/refund`)
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({
+        items: [{ item_id: "de9dbb16-277e-4d35-9f88-6c8c42f5e883", qty: 0.5 }],
+      });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      payment_status: "PAID",
+      refunded_amount: 5250,
+    });
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("refunded_amount = refunded_amount + $3"),
+      ["de9dbb16-277e-4d35-9f88-6c8c42f5e883", 0.5, 5250, 0],
+    );
+    expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("imports a validated Excel daily report with flexible headers", async () => {
+    const storeId = ms.store_id;
+    databaseQuery.mockImplementation(async (text: string, values?: unknown[]) => {
+      if (text.includes("FROM users AS account") && text.includes("password_hash")) {
+        const user = values?.[0] === "admin" ? admin : null;
+        return { rows: user ? [{ ...user, password_hash: adminHash }] : [], rowCount: user ? 1 : 0 };
+      }
+      if (text.includes("FROM user_sessions AS session") && text.includes("SELECT 1")) {
+        return { rows: [{ "?column?": 1 }], rowCount: 1 };
+      }
+      if (text.includes("SELECT id FROM stores WHERE id = $1 AND is_active")) {
+        return { rows: [{ id: storeId }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const login = await request(app).post("/api/auth/login").send({
+      username: "admin",
+      password: "correct-password",
+    });
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Daily");
+    sheet.addRow(["Ngày", "Doanh thu", "Hủy", "Giảm giá", "Số hóa đơn", "SL bán"]);
+    sheet.addRow(["2026-12-20", 37427990, 2500, 1000, 463, 4075]);
+    const file = Buffer.from(await workbook.xlsx.writeBuffer());
+    const response = await request(app)
+      .post("/api/ms/sales-report/import")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .field("store_id", storeId)
+      .attach("file", file, {
+        filename: "daily.xlsx",
+        contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.imported_rows).toBe(1);
+    expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
   });
 
   it("only advances warehouse orders from PENDING to APPROVED to IN_TRANSIT", async () => {

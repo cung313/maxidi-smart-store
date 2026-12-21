@@ -13,10 +13,21 @@ class PortalShell extends ConsumerWidget {
     _NavItem('Doanh thu', '/dashboard', Icons.query_stats_outlined),
     _NavItem('Bán hàng POS', '/pos', Icons.point_of_sale_outlined),
     _NavItem('Kết ca & đối soát', '/reconciliation', Icons.fact_check_outlined),
+    _NavItem('Báo cáo bán hàng', '/sales-report', Icons.bar_chart_outlined),
     _NavItem('Tồn kệ ERP', '/shelf', Icons.inventory_2_outlined),
     _NavItem('Dự báo & đơn kho', '/inbound', Icons.local_shipping_outlined),
     _NavItem('Kiểm kê AI', '/audit', Icons.photo_camera_outlined),
-    _NavItem('Quét kệ AI & Gợi ý nhập', '/shelf-audit', Icons.auto_awesome_outlined),
+    _NavItem(
+      'Quét kệ AI & Gợi ý nhập',
+      '/shelf-audit',
+      Icons.auto_awesome_outlined,
+    ),
+    _NavItem('Bản đồ cửa hàng', '/stores-map', Icons.map_outlined),
+    _NavItem(
+      'Hủy hàng / Write Off',
+      '/write-offs',
+      Icons.delete_sweep_outlined,
+    ),
   ];
 
   static const _adminItems = <_NavItem>[
@@ -27,14 +38,34 @@ class PortalShell extends ConsumerWidget {
     ),
     _NavItem('Cửa hàng & TK', '/admin/accounts', Icons.storefront_outlined),
     _NavItem('Sản phẩm & Dispo', '/admin/catalog', Icons.category_outlined),
+    _NavItem('Cập nhật giá bán', '/admin/prices', Icons.sell_outlined),
+    _NavItem('Báo cáo bán hàng', '/sales-report', Icons.bar_chart_outlined),
+    _NavItem('Bản đồ cửa hàng', '/stores-map', Icons.map_outlined),
+    _NavItem(
+      'Hủy hàng / Write Off',
+      '/write-offs',
+      Icons.delete_sweep_outlined,
+    ),
     _NavItem('Đơn & thiếu hàng', '/admin/orders', Icons.assignment_outlined),
-    _NavItem('Quét kệ AI & Gợi ý nhập', '/shelf-audit', Icons.auto_awesome_outlined),
+    _NavItem(
+      'Quét kệ AI & Gợi ý nhập',
+      '/shelf-audit',
+      Icons.auto_awesome_outlined,
+    ),
+  ];
+
+  static const _posItems = <_NavItem>[
+    _NavItem('Bán hàng POS', '/pos', Icons.point_of_sale_outlined),
   ];
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final auth = ref.watch(authControllerProvider);
-    final items = auth.role == 'ADMIN' ? _adminItems : _msItems;
+    final items = auth.role == 'ADMIN'
+        ? _adminItems
+        : auth.role == 'POS'
+        ? _posItems
+        : _msItems;
     final path = GoRouterState.of(context).uri.path;
     final selected = items.indexWhere((item) => item.path == path);
 
@@ -43,13 +74,17 @@ class PortalShell extends ConsumerWidget {
         final wide = constraints.maxWidth >= 840;
         final mobileItems = auth.role == 'ADMIN'
             ? items
+            : auth.role == 'POS'
+            ? _posItems
             : <_NavItem>[
                 _msItems[0],
                 _msItems[1],
                 _msItems[2],
                 const _NavItem('Thêm', '/more', Icons.more_horiz),
               ];
-        final mobileIndex = selected >= 0 && selected < 3 ? selected : 3;
+        final mobileIndex = selected >= 0 && selected < mobileItems.length
+            ? selected
+            : mobileItems.length - 1;
         return Scaffold(
           body: Row(
             children: [
@@ -125,7 +160,7 @@ class PortalShell extends ConsumerWidget {
                       ),
                   ],
                   onDestinationSelected: (value) {
-                    if (auth.role != 'ADMIN' && value == 3) {
+                    if (auth.role == 'MS' && value == 3) {
                       showModalBottomSheet<void>(
                         context: context,
                         builder: (sheetContext) => SafeArea(
@@ -188,7 +223,7 @@ class _PortalHeader extends StatelessWidget {
         Text(auth.displayName),
         const SizedBox(width: 8),
         Chip(
-          label: Text(auth.role == 'ADMIN' ? 'ADMIN' : 'MS'),
+          label: Text(auth.role ?? 'MS'),
           visualDensity: VisualDensity.compact,
           side: BorderSide.none,
           backgroundColor: const Color(0xffe6f4f1),

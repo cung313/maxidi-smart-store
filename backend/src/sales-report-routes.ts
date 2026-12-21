@@ -1,0 +1,653 @@
+import { Router } from "express";
+import ExcelJS from "exceljs";
+import multer from "multer";
+import { z } from "zod";
+import type { Database } from "./db";
+import { inTransaction } from "./db";
+import { requireAuth } from "./auth";
+import { HttpError } from "./errors";
+import { dateSchema, parse, uuidSchema } from "./validation";
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 5, parts: 6 },
+});
+
+type DailyMetric = {
+  date: string;
+  total_sales: string;
+  write_off_amount: string;
+  discount_amount: string;
+  cash_total: string;
+  qr_total: string;
+  customer_count: number;
+  items_sold_count: string;
+  write_off_pct: string;
+  discount_pct: string;
+  cash_pct: string;
+  qr_pct: string;
+  avg_basket_value: string;
+};
+
+const DAILY_METRICS_SQL = `
+  WITH registers AS (
+    SELECT register_date AS day, store_id,
+           SUM(total_sales) AS total_sales,
+           SUM(net_cash_receipt) AS cash_total,
+           SUM(qr_pay_total) AS qr_total,
+           SUM(discount_total) AS discount_total,
+           SUM(write_off_total) AS write_off_total,
+           SUM(customer_count)::INT AS customer_count,
+           SUM(items_sold_count)::NUMERIC(14,3) AS items_sold_count
+    FROM store_cash_registers
+    WHERE register_date BETWEEN $1::DATE AND $2::DATE
+      AND ($3::UUID IS NULL OR store_id = $3::UUID)
+    GROUP BY register_date, store_id
+  ),
+  pos_sales AS (
+    SELECT (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
+           tx.store_id,
+           SUM(tx.total_amount) AS total_sales,
+           SUM(CASE WHEN tx.payment_method = 'CASH' THEN tx.total_amount ELSE 0 END) AS cash_total,
+           SUM(CASE WHEN tx.payment_method = 'VIETQR' THEN tx.total_amount ELSE 0 END) AS qr_total,
+           SUM(tx.discount_amount) AS discount_total,
+           COUNT(DISTINCT tx.tx_number)::INT AS customer_count
+    FROM pos_transactions AS tx
+    WHERE tx.payment_status IN ('PAID', 'REFUNDED')
+      AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+      AND ($3::UUID IS NULL OR tx.store_id = $3::UUID)
+    GROUP BY (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
+  ),
+  pos_items AS (
+    SELECT (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
+           tx.store_id, COALESCE(SUM(item.qty - item.refunded_qty), 0)::NUMERIC(14,3) AS items_sold_count
+    FROM pos_transactions AS tx
+    JOIN pos_transaction_items AS item ON item.transaction_id = tx.id
+    WHERE tx.payment_status IN ('PAID', 'REFUNDED')
+      AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+      AND ($3::UUID IS NULL OR tx.store_id = $3::UUID)
+    GROUP BY (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
+  ),
+  pos AS (
+    SELECT sales.*, COALESCE(items.items_sold_count, 0)::INT AS items_sold_count
+    FROM pos_sales AS sales
+    LEFT JOIN pos_items AS items USING (day, store_id)
+  ),
+  legacy_sales AS (
+    SELECT (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
+           sales.store_id,
+           SUM(sales.total_amount) AS total_sales,
+           SUM(CASE WHEN sales.payment_method = 'CASH' THEN sales.total_amount ELSE 0 END) AS cash_total,
+           SUM(CASE WHEN sales.payment_method = 'VIETQR' THEN sales.total_amount ELSE 0 END) AS qr_total,
+           COUNT(DISTINCT sales.order_code)::INT AS customer_count
+    FROM sales_orders AS sales
+    WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+      AND ($3::UUID IS NULL OR sales.store_id = $3::UUID)
+    GROUP BY (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, sales.store_id
+  ),
+  legacy_items AS (
+    SELECT (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
+           sales.store_id, COALESCE(SUM(item.qty_sold), 0)::NUMERIC(14,3) AS items_sold_count
+    FROM sales_orders AS sales
+    JOIN sales_order_items AS item ON item.order_id = sales.id
+    WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+      AND ($3::UUID IS NULL OR sales.store_id = $3::UUID)
+    GROUP BY (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, sales.store_id
+  ),
+  legacy AS (
+    SELECT sales.*, COALESCE(items.items_sold_count, 0)::INT AS items_sold_count
+    FROM legacy_sales AS sales
+    LEFT JOIN legacy_items AS items USING (day, store_id)
+  ),
+  issues AS (
+    SELECT issue.issue_date AS day, issue.store_id, SUM(issue.total_amount) AS total_amount
+    FROM goods_issues AS issue
+    WHERE issue.status = 'POSTED' AND issue.issue_date BETWEEN $1::DATE AND $2::DATE
+      AND ($3::UUID IS NULL OR issue.store_id = $3::UUID)
+    GROUP BY issue.issue_date, issue.store_id
+  ),
+  combined AS (
+    SELECT COALESCE(reg.day, pos.day, legacy.day) AS day,
+           COALESCE(reg.store_id, pos.store_id, legacy.store_id) AS store_id,
+           CASE WHEN reg.total_sales IS NOT NULL THEN reg.total_sales
+                ELSE COALESCE(pos.total_sales, 0) + COALESCE(legacy.total_sales, 0) END AS total_sales,
+           CASE WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.cash_total, 0)
+                ELSE COALESCE(pos.cash_total, 0) + COALESCE(legacy.cash_total, 0) END AS cash_total,
+           CASE WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.qr_total, 0)
+                ELSE COALESCE(pos.qr_total, 0) + COALESCE(legacy.qr_total, 0) END AS qr_total,
+           CASE WHEN reg.total_sales IS NOT NULL THEN reg.discount_total
+                ELSE COALESCE(pos.discount_total, 0) END AS discount_total,
+           CASE WHEN reg.total_sales IS NOT NULL THEN reg.customer_count
+                ELSE COALESCE(pos.customer_count, 0) + COALESCE(legacy.customer_count, 0) END AS customer_count,
+           CASE WHEN reg.total_sales IS NOT NULL THEN reg.items_sold_count
+                ELSE COALESCE(pos.items_sold_count, 0) + COALESCE(legacy.items_sold_count, 0) END AS items_sold_count,
+           COALESCE(issues.total_amount, NULLIF(reg.write_off_total, 0), 0) AS write_off_amount
+    FROM registers AS reg
+    FULL JOIN pos ON pos.day = reg.day AND pos.store_id = reg.store_id
+    FULL JOIN legacy ON legacy.day = COALESCE(reg.day, pos.day)
+                    AND legacy.store_id = COALESCE(reg.store_id, pos.store_id)
+    LEFT JOIN issues ON issues.day = COALESCE(reg.day, pos.day, legacy.day)
+                    AND issues.store_id = COALESCE(reg.store_id, pos.store_id, legacy.store_id)
+  ),
+  date_rows AS (
+    SELECT generate_series($1::DATE, $2::DATE, INTERVAL '1 day')::DATE AS day
+  )
+  SELECT dates.day::TEXT AS date,
+         COALESCE(SUM(data.total_sales), 0)::NUMERIC(14,2)::TEXT AS total_sales,
+         COALESCE(SUM(data.write_off_amount), 0)::NUMERIC(14,2)::TEXT AS write_off_amount,
+         COALESCE(SUM(data.discount_total), 0)::NUMERIC(14,2)::TEXT AS discount_amount,
+         COALESCE(SUM(data.cash_total), 0)::NUMERIC(14,2)::TEXT AS cash_total,
+         COALESCE(SUM(data.qr_total), 0)::NUMERIC(14,2)::TEXT AS qr_total,
+         COALESCE(SUM(data.customer_count), 0)::INT AS customer_count,
+         COALESCE(SUM(data.items_sold_count), 0)::NUMERIC(14,3)::TEXT AS items_sold_count,
+         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
+              ELSE ROUND(COALESCE(SUM(data.write_off_amount), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS write_off_pct,
+         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
+              ELSE ROUND(COALESCE(SUM(data.discount_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS discount_pct,
+         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
+              ELSE ROUND(COALESCE(SUM(data.cash_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS cash_pct,
+         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
+              ELSE ROUND(COALESCE(SUM(data.qr_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS qr_pct,
+         CASE WHEN COALESCE(SUM(data.customer_count), 0) = 0 THEN 0
+              ELSE ROUND(SUM(data.total_sales) / SUM(data.customer_count), 2) END::TEXT AS avg_basket_value
+  FROM date_rows AS dates
+  LEFT JOIN combined AS data ON data.day = dates.day
+  GROUP BY dates.day
+  ORDER BY dates.day`;
+
+const normalizeHeader = (value: string) => value
+  .normalize("NFD")
+  .replace(/[\u0300-\u036f]/g, "")
+  .replace(/[đĐ]/g, "d")
+  .toLowerCase()
+  .replace(/[^a-z0-9]+/g, " ")
+  .trim();
+
+const HEADER_ALIASES = {
+  date: ["date", "ngay", "ngay ban", "ngay ket ca", "register date"],
+  revenue: ["revenue", "total sales", "sales", "doanh thu", "tong doanh thu", "total revenue"],
+  writeOff: ["write off", "writeoff", "huy", "huy hang", "gia tri huy", "write off amount"],
+  discount: ["discount", "discount amount", "giam gia", "tong giam gia"],
+  customers: ["customer", "customers", "bill", "bills", "customer count", "so khach", "so hoa don", "hoa don"],
+  items: ["qty sold", "items sold", "item qty", "quantity sold", "so luong ban", "sl ban"],
+  cash: ["cash", "cash total", "cash sales", "tien mat", "doanh thu tien mat"],
+  qr: ["qr", "vietqr", "qr pay", "qr pay total", "tien qr", "vietqr total"],
+  document: ["doc no", "document number", "so chung tu", "docno"],
+} as const;
+
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let value = "";
+  let quoted = false;
+  const source = text.replace(/^\uFEFF/, "");
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index]!;
+    if (quoted && character === '"' && source[index + 1] === '"') {
+      value += '"';
+      index += 1;
+    } else if (character === '"') {
+      quoted = !quoted;
+    } else if (!quoted && character === ",") {
+      row.push(value);
+      value = "";
+    } else if (!quoted && (character === "\n" || character === "\r")) {
+      if (character === "\r" && source[index + 1] === "\n") index += 1;
+      row.push(value);
+      value = "";
+      if (row.some((cell) => cell.trim() !== "")) rows.push(row);
+      row = [];
+    } else {
+      value += character;
+    }
+  }
+  if (quoted) throw new HttpError(400, "CSV contains an unclosed quoted field", "INVALID_IMPORT");
+  if (value !== "" || row.length) {
+    row.push(value);
+    if (row.some((cell) => cell.trim() !== "")) rows.push(row);
+  }
+  return rows;
+}
+
+function parseDateCell(value: unknown): string {
+  if (value instanceof Date && !Number.isNaN(value.valueOf())) {
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+  }
+  const text = String(value ?? "").trim();
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text);
+  const local = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(text);
+  const match = iso
+    ? [iso[1]!, iso[2]!, iso[3]!]
+    : local ? [local[3]!, local[2]!, local[1]!] : null;
+  if (!match) throw new HttpError(400, `Invalid report date: ${text}`, "INVALID_IMPORT");
+  const [year, month, day] = match.map(Number);
+  const date = new Date(Date.UTC(year!, month! - 1, day!));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month! - 1 || date.getUTCDate() !== day) {
+    throw new HttpError(400, `Invalid report date: ${text}`, "INVALID_IMPORT");
+  }
+  return `${year!.toString().padStart(4, "0")}-${month!.toString().padStart(2, "0")}-${day!.toString().padStart(2, "0")}`;
+}
+
+function parseAmount(value: unknown, field: string, optional = false): number | null {
+  if (value == null || String(value).trim() === "") {
+    if (optional) return null;
+    throw new HttpError(400, `Missing ${field} value`, "INVALID_IMPORT");
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) throw new HttpError(400, `Invalid ${field} value`, "INVALID_IMPORT");
+    return Math.round(value * 100) / 100;
+  }
+  let text = String(value).trim().replace(/[\s\u00a0₫đ]/gi, "");
+  if (/^-/.test(text)) throw new HttpError(400, `Invalid ${field} value`, "INVALID_IMPORT");
+  const lastSeparator = Math.max(text.lastIndexOf(","), text.lastIndexOf("."));
+  const decimalDigits = lastSeparator < 0 ? 0 : text.length - lastSeparator - 1;
+  if (lastSeparator >= 0 && decimalDigits > 0 && decimalDigits <= 2) {
+    const decimal = text.slice(lastSeparator + 1);
+    text = `${text.slice(0, lastSeparator).replace(/[,.]/g, "")}.${decimal}`;
+  } else {
+    text = text.replace(/[,.]/g, "");
+  }
+  const amount = Number(text);
+  if (!Number.isFinite(amount) || amount < 0) throw new HttpError(400, `Invalid ${field} value`, "INVALID_IMPORT");
+  return Math.round(amount * 100) / 100;
+}
+
+function parseCount(value: unknown, field: string): number | null {
+  const amount = parseAmount(value, field, true);
+  if (amount === null) return null;
+  if (!Number.isInteger(amount) || amount > 2_000_000_000) {
+    throw new HttpError(400, `Invalid ${field} value`, "INVALID_IMPORT");
+  }
+  return amount;
+}
+
+function parseRows(rows: unknown[][]) {
+  if (rows.length < 2) throw new HttpError(400, "The import file has no data rows", "INVALID_IMPORT");
+  if (rows.length > 5001) throw new HttpError(400, "The import file may contain at most 5,000 rows", "INVALID_IMPORT");
+  const headers = rows[0]!.map((cell) => normalizeHeader(String(cell ?? "")));
+  const findHeader = (field: keyof typeof HEADER_ALIASES) =>
+    headers.findIndex((header) => (HEADER_ALIASES[field] as readonly string[]).includes(header));
+  const columns = {
+    date: findHeader("date"),
+    revenue: findHeader("revenue"),
+    writeOff: findHeader("writeOff"),
+    discount: findHeader("discount"),
+    customers: findHeader("customers"),
+    items: findHeader("items"),
+    cash: findHeader("cash"),
+    qr: findHeader("qr"),
+    document: findHeader("document"),
+  };
+  if (columns.date < 0 || columns.revenue < 0) {
+    throw new HttpError(400, "Required headers: Date/Ngày and Revenue/Doanh thu", "INVALID_IMPORT_HEADERS");
+  }
+  const parsed = rows.slice(1).map((cells, rowIndex) => {
+    const cell = (index: number) => index < 0 ? null : cells[index] ?? null;
+    const registerDate = parseDateCell(cell(columns.date));
+    const totalSales = parseAmount(cell(columns.revenue), `Revenue on row ${rowIndex + 2}`)!;
+    return {
+      registerDate,
+      totalSales,
+      writeOffTotal: parseAmount(cell(columns.writeOff), "Write Off", true),
+      discountTotal: parseAmount(cell(columns.discount), "Discount", true),
+      customerCount: parseCount(cell(columns.customers), "Customer/Bill count"),
+      itemsSoldCount: parseCount(cell(columns.items), "Quantity sold"),
+      cashTotal: parseAmount(cell(columns.cash), "Cash", true),
+      qrTotal: parseAmount(cell(columns.qr), "QR Pay", true),
+      docNo: cell(columns.document) == null ? null : String(cell(columns.document)).trim().slice(0, 40) || null,
+    };
+  });
+  if (new Set(parsed.map((row) => row.registerDate)).size !== parsed.length) {
+    throw new HttpError(400, "Only one daily report per date is allowed in an import file", "INVALID_IMPORT");
+  }
+  return parsed;
+}
+
+async function workbookRows(buffer: Buffer, extension: string): Promise<unknown[][]> {
+  if (extension === ".csv") return parseCsv(buffer.toString("utf8"));
+  const workbook = new ExcelJS.Workbook();
+  const ownedBuffer = new ArrayBuffer(buffer.byteLength);
+  new Uint8Array(ownedBuffer).set(buffer);
+  await workbook.xlsx.load(ownedBuffer);
+  const sheet = workbook.worksheets[0];
+  if (!sheet) throw new HttpError(400, "The workbook does not contain a worksheet", "INVALID_IMPORT");
+  if (sheet.rowCount > 5001 || sheet.columnCount > 64) {
+    throw new HttpError(400, "The workbook is too large for a daily report import", "INVALID_IMPORT");
+  }
+  const rows: unknown[][] = [];
+  sheet.eachRow({ includeEmpty: false }, (row) => {
+    const values: unknown[] = [];
+    row.eachCell({ includeEmpty: true }, (cell, columnNumber) => {
+      const value = cell.value;
+      if (value && typeof value === "object" && !(value instanceof Date)) {
+        const cellValue = value as { formula?: string; sharedFormula?: string; result?: unknown; text?: string };
+        if (cellValue.formula || cellValue.sharedFormula) {
+          throw new HttpError(400, "Formula cells are not allowed in imported reports", "INVALID_IMPORT");
+        }
+        values[columnNumber - 1] = cellValue.result ?? cellValue.text ?? "";
+      } else {
+        values[columnNumber - 1] = value;
+      }
+    });
+    rows.push(values);
+  });
+  return rows;
+}
+
+async function getDailyMetrics(database: Database, from: string, to: string, storeId: string | null) {
+  const result = await database.query<DailyMetric>(DAILY_METRICS_SQL, [from, to, storeId]);
+  return result.rows;
+}
+
+function total(rows: DailyMetric[], field: "total_sales" | "write_off_amount" | "discount_amount" | "cash_total" | "qr_total" | "customer_count" | "items_sold_count") {
+  return rows.reduce((sum, row) => sum + Number(row[field] ?? 0), 0);
+}
+
+function dateOffset(date: string, days: number) {
+  const result = new Date(`${date}T00:00:00Z`);
+  result.setUTCDate(result.getUTCDate() + days);
+  return result.toISOString().slice(0, 10);
+}
+
+function mondayFor(date: string) {
+  const parsed = new Date(`${date}T00:00:00Z`);
+  if (parsed.getUTCDay() !== 1) {
+    throw new HttpError(400, "week_start must be a Monday", "VALIDATION_ERROR");
+  }
+  return date;
+}
+
+async function getWeeklyReport(database: Database, weekStart: string, storeId: string | null) {
+  const metrics = await getDailyMetrics(database, dateOffset(weekStart, -7), dateOffset(weekStart, 6), storeId);
+  const byDate = new Map(metrics.map((row) => [row.date, row]));
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const date = dateOffset(weekStart, index);
+    const current = byDate.get(date)!;
+    const previous = byDate.get(dateOffset(date, -7))!;
+    const lastSales = Number(previous.total_sales);
+    const sales = Number(current.total_sales);
+    return {
+      date,
+      total_sales: sales,
+      last_week_sales: lastSales,
+      wow_pct: lastSales === 0 ? null : Math.round((sales - lastSales) / lastSales * 10_000) / 100,
+      write_off_amount: Number(current.write_off_amount),
+      last_week_write_off_amount: Number(previous.write_off_amount),
+      discount_amount: Number(current.discount_amount),
+      last_week_discount_amount: Number(previous.discount_amount),
+      customer_count: current.customer_count,
+      last_week_customer_count: previous.customer_count,
+      items_sold_count: current.items_sold_count,
+      last_week_items_sold_count: previous.items_sold_count,
+    };
+  });
+  const current = metrics.filter((row) => row.date >= weekStart && row.date <= dateOffset(weekStart, 6));
+  const previous = metrics.filter((row) => row.date >= dateOffset(weekStart, -7) && row.date < weekStart);
+  const products = await database.query<{
+    store_id: string;
+    store_code: string;
+    store_name: string;
+    product_id: string;
+    plu: string;
+    name: string;
+    uom: string;
+    qty_per_uom: string;
+    lead_time_days: number;
+    stock_qty: string;
+    min_qty: string;
+    week_qty: string;
+    last_week_qty: string;
+    avg_daily_qty: string;
+    last_week_avg_daily_qty: string;
+  }>(
+    `WITH sold AS (
+       SELECT tx.store_id, item.product_id,
+              SUM(item.qty - item.refunded_qty) FILTER (
+                WHERE (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE
+                  AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+              ) AS current_qty,
+              SUM(item.qty - item.refunded_qty) FILTER (
+                WHERE (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+                  AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE
+              ) AS last_qty
+       FROM pos_transactions AS tx
+       JOIN pos_transaction_items AS item ON item.transaction_id = tx.id
+       WHERE tx.payment_status IN ('PAID', 'REFUNDED')
+         AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+         AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+         AND ($2::UUID IS NULL OR tx.store_id = $2::UUID)
+       GROUP BY tx.store_id, item.product_id
+       UNION ALL
+       SELECT sales.store_id, item.product_id,
+              SUM(item.qty_sold) FILTER (
+                WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE
+                  AND (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+              ),
+              SUM(item.qty_sold) FILTER (
+                WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+                  AND (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE
+              )
+       FROM sales_orders AS sales
+       JOIN sales_order_items AS item ON item.order_id = sales.id
+       WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+         AND (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+         AND ($2::UUID IS NULL OR sales.store_id = $2::UUID)
+       GROUP BY sales.store_id, item.product_id
+     ),
+     quantities AS (
+       SELECT store_id, product_id, SUM(current_qty) AS current_qty, SUM(last_qty) AS last_qty
+       FROM sold GROUP BY store_id, product_id
+     )
+     SELECT store.id AS store_id, store.store_code, store.store_name,
+            product.id AS product_id, product.plu, product.name, product.uom,
+            product.qty_per_uom, dispo.lead_time_days,
+            COALESCE(stock.current_qty, 0)::NUMERIC(14,2) AS stock_qty,
+            COALESCE(stock.min_qty, 0)::NUMERIC(14,2) AS min_qty,
+            COALESCE(quantities.current_qty, 0)::NUMERIC(14,2) AS week_qty,
+            COALESCE(quantities.last_qty, 0)::NUMERIC(14,2) AS last_week_qty,
+            COALESCE(quantities.current_qty, 0) / 7.0 AS avg_daily_qty,
+            COALESCE(quantities.last_qty, 0) / 7.0 AS last_week_avg_daily_qty
+     FROM quantities
+     JOIN stores AS store ON store.id = quantities.store_id
+     JOIN products AS product ON product.id = quantities.product_id AND product.is_active = TRUE
+     JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
+     LEFT JOIN store_shelf_inventory AS stock
+       ON stock.store_id = store.id AND stock.product_id = product.id
+     ORDER BY store.store_code, week_qty DESC, product.name`,
+    [weekStart, storeId],
+  );
+  const productRatios = products.rows.map((row) => {
+    const average = Number(row.avg_daily_qty);
+    const lastAverage = Number(row.last_week_avg_daily_qty);
+    const suggestedQty = Math.max(
+      0,
+      average * Number(row.lead_time_days) + Number(row.min_qty) - Number(row.stock_qty),
+    );
+    return {
+      ...row,
+      wow_pct: lastAverage === 0 ? null : Math.round((average - lastAverage) / lastAverage * 10_000) / 100,
+      suggested_order_ratio: lastAverage === 0 ? null : Math.round(average / lastAverage * 100) / 100,
+      suggested_uom: Math.ceil(suggestedQty / Math.max(Number(row.qty_per_uom), 1)),
+    };
+  });
+  return {
+    week_start: weekStart,
+    week_end: dateOffset(weekStart, 6),
+    current_week: {
+      total_sales: total(current, "total_sales"),
+      write_off_amount: total(current, "write_off_amount"),
+      discount_amount: total(current, "discount_amount"),
+      customer_count: total(current, "customer_count"),
+      items_sold_count: total(current, "items_sold_count"),
+    },
+    last_week: {
+      total_sales: total(previous, "total_sales"),
+      write_off_amount: total(previous, "write_off_amount"),
+      discount_amount: total(previous, "discount_amount"),
+      customer_count: total(previous, "customer_count"),
+      items_sold_count: total(previous, "items_sold_count"),
+    },
+    days,
+    product_order_ratios: productRatios,
+  };
+}
+
+function reportScope(request: { principal?: { role: string; storeId: string | null } }) {
+  return request.principal?.role === "ADMIN" ? null : request.principal?.storeId ?? null;
+}
+
+export function createSalesReportRouter(database: Database) {
+  const router = Router();
+  router.use(requireAuth(database));
+  router.use((request, _response, next) => {
+    if (request.principal?.role !== "ADMIN" && request.principal?.role !== "MS") {
+      next(new HttpError(403, "MS or administrator access required", "FORBIDDEN"));
+      return;
+    }
+    next();
+  });
+
+  router.get("/daily", async (request, response) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const from = typeof request.query.from === "string" ? request.query.from : today;
+    const to = typeof request.query.to === "string" ? request.query.to : from;
+    parse(dateSchema, from);
+    parse(dateSchema, to);
+    if (from > to) throw new HttpError(400, "from must be on or before to", "VALIDATION_ERROR");
+    const range = (new Date(`${to}T00:00:00Z`).valueOf() - new Date(`${from}T00:00:00Z`).valueOf()) / 86_400_000;
+    if (range > 366) throw new HttpError(400, "Date range cannot exceed 367 days", "VALIDATION_ERROR");
+    response.json(await getDailyMetrics(database, from, to, reportScope(request)));
+  });
+
+  router.get("/weekly", async (request, response) => {
+    const weekStart = parse(dateSchema, request.query.week_start);
+    response.json(await getWeeklyReport(database, mondayFor(weekStart), reportScope(request)));
+  });
+
+  router.post("/import", upload.single("file"), async (request, response) => {
+    const file = request.file;
+    if (!file) throw new HttpError(400, "Attach one .xlsx or .csv file in the file field", "INVALID_IMPORT");
+    const extension = file.originalname.toLowerCase().slice(file.originalname.lastIndexOf("."));
+    const allowedMimeTypes = new Set([
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "text/csv",
+      "application/csv",
+      "application/vnd.ms-excel",
+      "application/octet-stream",
+    ]);
+    if (![".xlsx", ".csv"].includes(extension) || !allowedMimeTypes.has(file.mimetype)) {
+      throw new HttpError(415, "Only .xlsx and .csv report files are accepted", "UNSUPPORTED_FILE_TYPE");
+    }
+    const rows = parseRows(await workbookRows(file.buffer, extension));
+    const isAdmin = request.principal!.role === "ADMIN";
+    const storeId = isAdmin
+      ? parse(uuidSchema, request.body.store_id)
+      : request.principal!.storeId;
+    if (!storeId) throw new HttpError(400, "Choose a store for this import", "VALIDATION_ERROR");
+    const existingStore = await database.query("SELECT id FROM stores WHERE id = $1 AND is_active = TRUE", [storeId]);
+    if (!existingStore.rowCount) throw new HttpError(404, "Active store not found", "NOT_FOUND");
+    await inTransaction(database, async (client) => {
+      for (const row of rows) {
+        await client.query(
+          `INSERT INTO store_cash_registers
+             (register_date, store_id, doc_no, starting_drawer, total_sales,
+              write_off_total, discount_total, customer_count, items_sold_count,
+              net_cash_receipt, qr_pay_total, remarks, status, opened_by, closed_by, closed_at)
+           VALUES ($1, $2, $3, 3000000, $4, COALESCE($5, 0), COALESCE($6, 0),
+                   COALESCE($7, 0), COALESCE($8, 0), $9, $10, 'Imported daily report',
+                   'Closed', $11, $11, NOW())
+           ON CONFLICT (store_id, register_date) DO UPDATE SET
+             doc_no = COALESCE(EXCLUDED.doc_no, store_cash_registers.doc_no),
+             total_sales = EXCLUDED.total_sales,
+             write_off_total = COALESCE($5, store_cash_registers.write_off_total),
+             discount_total = COALESCE($6, store_cash_registers.discount_total),
+             customer_count = COALESCE($7, store_cash_registers.customer_count),
+             items_sold_count = COALESCE($8, store_cash_registers.items_sold_count),
+             net_cash_receipt = COALESCE($9, store_cash_registers.net_cash_receipt),
+             qr_pay_total = COALESCE($10, store_cash_registers.qr_pay_total),
+             status = 'Closed', closed_by = EXCLUDED.closed_by,
+             closed_at = COALESCE(store_cash_registers.closed_at, NOW()),
+             updated_at = NOW()`,
+          [
+            row.registerDate, storeId, row.docNo, row.totalSales, row.writeOffTotal,
+            row.discountTotal, row.customerCount, row.itemsSoldCount, row.cashTotal,
+            row.qrTotal, request.principal!.id,
+          ],
+        );
+      }
+    });
+    response.status(201).json({ imported_rows: rows.length, store_id: storeId });
+  });
+
+  router.get("/export", async (request, response) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const from = typeof request.query.from === "string" ? request.query.from : today;
+    const to = typeof request.query.to === "string" ? request.query.to : from;
+    const weekStart = typeof request.query.week_start === "string"
+      ? parse(dateSchema, request.query.week_start)
+      : mondayFor(dateOffset(today, -((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7)));
+    parse(dateSchema, from);
+    parse(dateSchema, to);
+    if (from > to) throw new HttpError(400, "from must be on or before to", "VALIDATION_ERROR");
+    const scope = reportScope(request);
+    const daily = await getDailyMetrics(database, from, to, scope);
+    const weekly = await getWeeklyReport(database, mondayFor(weekStart), scope);
+    const workbook = new ExcelJS.Workbook();
+    const dailySheet = workbook.addWorksheet("Báo cáo ngày");
+    dailySheet.columns = [
+      { header: "Ngày", key: "date", width: 14 },
+      { header: "Doanh thu", key: "total_sales", width: 18 },
+      { header: "Giá trị hủy", key: "write_off_amount", width: 18 },
+      { header: "% hủy", key: "write_off_pct", width: 12 },
+      { header: "Giảm giá", key: "discount_amount", width: 18 },
+      { header: "% giảm giá", key: "discount_pct", width: 14 },
+      { header: "Tiền mặt", key: "cash_total", width: 18 },
+      { header: "% tiền mặt", key: "cash_pct", width: 14 },
+      { header: "QR Pay", key: "qr_total", width: 18 },
+      { header: "% QR", key: "qr_pct", width: 12 },
+      { header: "Khách hàng / hóa đơn", key: "customer_count", width: 22 },
+      { header: "Số lượng bán", key: "items_sold_count", width: 16 },
+      { header: "Giá trị giỏ TB", key: "avg_basket_value", width: 18 },
+    ];
+    for (const row of daily) dailySheet.addRow(row);
+    const weeklySheet = workbook.addWorksheet("Báo cáo tuần");
+    weeklySheet.columns = [
+      { header: "Ngày", key: "date", width: 14 },
+      { header: "Doanh thu tuần này", key: "total_sales", width: 20 },
+      { header: "Doanh thu tuần trước", key: "last_week_sales", width: 22 },
+      { header: "WoW %", key: "wow_pct", width: 12 },
+      { header: "Giá trị hủy", key: "write_off_amount", width: 18 },
+      { header: "Giảm giá", key: "discount_amount", width: 18 },
+      { header: "Khách / hóa đơn", key: "customer_count", width: 20 },
+      { header: "Số lượng bán", key: "items_sold_count", width: 16 },
+    ];
+    for (const row of weekly.days) weeklySheet.addRow(row);
+    weeklySheet.addRow([]);
+    weeklySheet.addRow(["Tỷ lệ bán và đề xuất nhập theo sản phẩm"]);
+    weeklySheet.addRow([
+      "Cửa hàng", "PLU", "Sản phẩm", "SL TB/ngày", "SL TB/ngày tuần trước",
+      "WoW %", "Tỷ lệ đề xuất", "SL đề xuất (UOM)", "UOM",
+    ]);
+    for (const row of weekly.product_order_ratios) {
+      weeklySheet.addRow([
+        `${row.store_code} · ${row.store_name}`, row.plu, row.name, row.avg_daily_qty,
+        row.last_week_avg_daily_qty, row.wow_pct, row.suggested_order_ratio,
+        row.suggested_uom, row.uom,
+      ]);
+    }
+    for (const sheet of [dailySheet, weeklySheet]) {
+      sheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
+      sheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0F2942" } };
+      sheet.views = [{ state: "frozen", ySplit: 1 }];
+      sheet.autoFilter = { from: "A1", to: `${String.fromCharCode(64 + sheet.columnCount)}1` };
+    }
+    const buffer = await workbook.xlsx.writeBuffer();
+    response
+      .status(200)
+      .type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+      .set("Content-Disposition", `attachment; filename="maxidi-sales-report-${from}-${to}.xlsx"`)
+      .send(Buffer.from(buffer));
+  });
+
+  return router;
+}
