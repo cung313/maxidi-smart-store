@@ -23,6 +23,12 @@ const msAccountSchema = z.object({
   email: z.string().trim().email().max(255),
   full_name: z.string().trim().min(1),
   password: z.string().min(8).max(128),
+  pos_terminal: z.string().trim().min(1).max(60).optional(),
+  default_float_amount: z.number().finite().min(0).default(1500000),
+  device_mode: z.enum(["PHYSICAL_POS", "MOBILE_SIM"]).default("PHYSICAL_POS"),
+});
+const deviceModeSchema = z.object({
+  device_mode: z.enum(["PHYSICAL_POS", "MOBILE_SIM"]),
 });
 const passwordSchema = z.object({ password: z.string().min(8).max(128) });
 const productSchema = z.object({
@@ -133,7 +139,8 @@ export function createAdminRouter(database: Database) {
     const result = await database.query(
       `SELECT account.id, account.username, account.email, account.full_name,
               account.role, account.store_id, store.store_code, store.store_name,
-              account.is_active, account.created_at
+              account.is_active, account.created_at, account.pos_terminal,
+              account.default_float_amount, account.device_mode
        FROM users AS account
        LEFT JOIN stores AS store ON store.id = account.store_id
        WHERE ($1::TEXT IS NULL OR account.username ILIKE '%' || $1 || '%'
@@ -149,11 +156,19 @@ export function createAdminRouter(database: Database) {
     const body = parse(msAccountSchema, request.body);
     const passwordHash = await hashPassword(body.password);
     const result = await database.query(
-      `INSERT INTO users (store_id, username, email, password_hash, full_name, role)
-       SELECT store.id, $2, $3, $4, $5, $6
+      `INSERT INTO users
+         (store_id, username, email, password_hash, full_name, role,
+          pos_terminal, default_float_amount, device_mode)
+       SELECT store.id, $2, $3, $4, $5, $6, $7, $8, $9
        FROM stores AS store WHERE store.id = $1 AND store.is_active = TRUE
-       RETURNING id, store_id, username, email, full_name, role, is_active, created_at`,
-      [body.store_id, body.username, body.email, passwordHash, body.full_name, body.role],
+       RETURNING id, store_id, username, email, full_name, role, is_active, created_at,
+                 pos_terminal, default_float_amount, device_mode`,
+      [
+        body.store_id, body.username, body.email, passwordHash, body.full_name,
+        body.role, body.role === "POS" ? body.pos_terminal ?? "POS 1" : null,
+        body.role === "POS" ? body.default_float_amount : 0,
+        body.role === "POS" ? body.device_mode : "MOBILE_SIM",
+      ],
     );
     if (!result.rows[0]) throw new HttpError(404, "Active store not found", "NOT_FOUND");
     response.status(201).json(result.rows[0]);
@@ -175,6 +190,19 @@ export function createAdminRouter(database: Database) {
         [userId],
       );
     }
+    response.json(result.rows[0]);
+  });
+
+  router.patch("/users/:userId/device-mode", async (request, response) => {
+    const userId = parse(uuidSchema, request.params.userId);
+    const body = parse(deviceModeSchema, request.body);
+    const result = await database.query(
+      `UPDATE users SET device_mode = $2, updated_at = NOW()
+       WHERE id = $1 AND role = 'POS'
+       RETURNING id, username, pos_terminal, default_float_amount, device_mode`,
+      [userId, body.device_mode],
+    );
+    if (!result.rows[0]) throw new HttpError(404, "POS account not found", "NOT_FOUND");
     response.json(result.rows[0]);
   });
 
@@ -237,7 +265,7 @@ export function createAdminRouter(database: Database) {
        FROM products AS product
        LEFT JOIN product_barcodes AS barcode ON barcode.product_id = product.id
        WHERE ($1::TEXT IS NULL OR product.plu ILIKE '%' || $1 || '%'
-              OR product.name ILIKE '%' || $1 || '%')
+              OR unaccent(LOWER(product.name)) LIKE unaccent(LOWER('%' || $1 || '%')))
          AND ($2::TEXT IS NULL OR product.dispo_code = $2)
          AND ($3::BOOLEAN IS NULL OR product.is_active = $3)
        GROUP BY product.id ORDER BY product.plu`,

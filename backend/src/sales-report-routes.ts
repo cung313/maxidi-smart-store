@@ -550,13 +550,13 @@ export function createSalesReportRouter(database: Database) {
       for (const row of rows) {
         await client.query(
           `INSERT INTO store_cash_registers
-             (register_date, store_id, doc_no, starting_drawer, total_sales,
+             (register_date, store_id, pos_terminal, doc_no, starting_drawer, total_sales,
               write_off_total, discount_total, customer_count, items_sold_count,
               net_cash_receipt, qr_pay_total, remarks, status, opened_by, closed_by, closed_at)
-           VALUES ($1, $2, $3, 3000000, $4, COALESCE($5, 0), COALESCE($6, 0),
+           VALUES ($1, $2, 'STORE', $3, 3000000, $4, COALESCE($5, 0), COALESCE($6, 0),
                    COALESCE($7, 0), COALESCE($8, 0), $9, $10, 'Imported daily report',
                    'Closed', $11, $11, NOW())
-           ON CONFLICT (store_id, register_date) DO UPDATE SET
+           ON CONFLICT (store_id, register_date, pos_terminal) DO UPDATE SET
              doc_no = COALESCE(EXCLUDED.doc_no, store_cash_registers.doc_no),
              total_sales = EXCLUDED.total_sales,
              write_off_total = COALESCE($5, store_cash_registers.write_off_total),

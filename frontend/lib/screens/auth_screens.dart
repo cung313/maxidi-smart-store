@@ -44,7 +44,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   void _fill(String username) {
     _username.text = username;
-    _password.text = '123456';
+    _password.clear();
   }
 
   @override
@@ -54,161 +54,158 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     return Scaffold(
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 980),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final wide = constraints.maxWidth > 680;
-                return Card(
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final horizontalPadding = constraints.maxWidth < 480 ? 16.0 : 32.0;
+          final contentWidth = (constraints.maxWidth - horizontalPadding * 2)
+              .clamp(0.0, 980.0);
+          final wide = contentWidth >= 700;
+          final form = _loginForm(context, auth);
+          return Center(
+            child: SingleChildScrollView(
+              padding: EdgeInsets.all(horizontalPadding),
+              child: SizedBox(
+                width: contentWidth,
+                child: Card(
                   clipBehavior: Clip.antiAlias,
-                  child: Flex(
-                    direction: wide ? Axis.horizontal : Axis.vertical,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (wide)
-                        Expanded(
-                          child: Container(
-                            constraints: const BoxConstraints(minHeight: 560),
-                            padding: const EdgeInsets.all(42),
-                            color: const Color(0xff075e58),
-                            child: const _BrandPanel(),
-                          ),
-                        ),
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.all(36),
-                          child: Form(
-                            key: _formKey,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                if (!wide) const _BrandPanel(compact: true),
-                                Text(
-                                  'Đăng nhập',
-                                  style: Theme.of(
-                                    context,
-                                  ).textTheme.headlineSmall,
+                  child: wide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Container(
+                                constraints: const BoxConstraints(
+                                  minHeight: 560,
                                 ),
-                                const SizedBox(height: 8),
-                                const Text(
-                                  'Truy cập không gian vận hành cửa hàng MAXIDI.',
-                                ),
-                                const SizedBox(height: 24),
-                                TextFormField(
-                                  controller: _username,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Tài khoản hoặc email',
-                                    prefixIcon: Icon(Icons.person_outline),
-                                  ),
-                                  validator: (value) =>
-                                      value == null || value.trim().isEmpty
-                                      ? 'Vui lòng nhập tài khoản.'
-                                      : null,
-                                  onFieldSubmitted: (_) => _login(),
-                                ),
-                                const SizedBox(height: 14),
-                                TextFormField(
-                                  controller: _password,
-                                  obscureText: _obscure,
-                                  decoration: InputDecoration(
-                                    labelText: 'Mật khẩu',
-                                    prefixIcon: const Icon(Icons.lock_outline),
-                                    suffixIcon: IconButton(
-                                      onPressed: () =>
-                                          setState(() => _obscure = !_obscure),
-                                      icon: Icon(
-                                        _obscure
-                                            ? Icons.visibility_outlined
-                                            : Icons.visibility_off_outlined,
-                                      ),
-                                    ),
-                                  ),
-                                  validator: (value) =>
-                                      value == null || value.isEmpty
-                                      ? 'Vui lòng nhập mật khẩu.'
-                                      : null,
-                                  onFieldSubmitted: (_) => _login(),
-                                ),
-                                if (_error != null) ...[
-                                  const SizedBox(height: 12),
-                                  Text(
-                                    _error!,
-                                    style: TextStyle(
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.error,
-                                    ),
-                                  ),
-                                ],
-                                const SizedBox(height: 18),
-                                FilledButton(
-                                  onPressed: auth.isBusy ? null : _login,
-                                  child: auth.isBusy
-                                      ? const SizedBox(
-                                          width: 20,
-                                          height: 20,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                          ),
-                                        )
-                                      : const Text('Đăng nhập'),
-                                ),
-                                Align(
-                                  alignment: Alignment.centerRight,
-                                  child: TextButton(
-                                    onPressed: () =>
-                                        context.go('/forgot-password'),
-                                    child: const Text('Quên mật khẩu?'),
-                                  ),
-                                ),
-                                const Divider(height: 24),
-                                Text(
-                                  'Tài khoản demo',
-                                  style: Theme.of(context).textTheme.titleSmall,
-                                ),
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    OutlinedButton.icon(
-                                      onPressed: () => _fill('admin'),
-                                      icon: const Icon(
-                                        Icons.admin_panel_settings,
-                                      ),
-                                      label: const Text('Admin · admin'),
-                                    ),
-                                    OutlinedButton.icon(
-                                      onPressed: () => _fill('ms001'),
-                                      icon: const Icon(Icons.storefront),
-                                      label: const Text('Cửa hàng · ms001'),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  'Mật khẩu demo: 123456',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
+                                padding: const EdgeInsets.all(42),
+                                color: const Color(0xff0284c7),
+                                child: const _BrandPanel(),
+                              ),
                             ),
-                          ),
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.all(36),
+                                child: form,
+                              ),
+                            ),
+                          ],
+                        )
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const Padding(
+                              padding: EdgeInsets.all(24),
+                              child: _BrandPanel(compact: true),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: form,
+                            ),
+                          ],
                         ),
-                      ),
-                    ],
-                  ),
-                );
-              },
+                ),
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
+
+  Widget _loginForm(BuildContext context, AuthController auth) => Form(
+    key: _formKey,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Đăng nhập', style: Theme.of(context).textTheme.headlineSmall),
+        const SizedBox(height: 8),
+        const Text('Truy cập không gian vận hành cửa hàng MAXIDI.'),
+        const SizedBox(height: 24),
+        TextFormField(
+          controller: _username,
+          decoration: const InputDecoration(
+            labelText: 'Tài khoản hoặc email',
+            prefixIcon: Icon(Icons.person_outline),
+          ),
+          validator: (value) => value == null || value.trim().isEmpty
+              ? 'Vui lòng nhập tài khoản.'
+              : null,
+          onFieldSubmitted: (_) => _login(),
+        ),
+        const SizedBox(height: 14),
+        TextFormField(
+          controller: _password,
+          obscureText: _obscure,
+          decoration: InputDecoration(
+            labelText: 'Mật khẩu',
+            prefixIcon: const Icon(Icons.lock_outline),
+            suffixIcon: IconButton(
+              onPressed: () => setState(() => _obscure = !_obscure),
+              icon: Icon(
+                _obscure
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+              ),
+            ),
+          ),
+          validator: (value) =>
+              value == null || value.isEmpty ? 'Vui lòng nhập mật khẩu.' : null,
+          onFieldSubmitted: (_) => _login(),
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            _error!,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        ],
+        const SizedBox(height: 18),
+        FilledButton(
+          onPressed: auth.isBusy ? null : _login,
+          child: auth.isBusy
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Đăng nhập'),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            onPressed: () => context.go('/forgot-password'),
+            child: const Text('Quên mật khẩu?'),
+          ),
+        ),
+        const Divider(height: 24),
+        Text('Tài khoản demo', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: () => _fill('admin'),
+              icon: const Icon(Icons.admin_panel_settings),
+              label: const Text('Admin · admin'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => _fill('ms_2101'),
+              icon: const Icon(Icons.storefront),
+              label: const Text('Cửa hàng · ms_2101'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'Dùng mật khẩu được quản trị viên cấp.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    ),
+  );
 }
 
 class _BrandPanel extends StatelessWidget {

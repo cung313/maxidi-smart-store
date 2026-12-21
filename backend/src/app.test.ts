@@ -94,6 +94,17 @@ describe("authentication and role boundaries", () => {
       if (text.includes("SELECT id FROM store_cash_registers")) {
         return { rows: [{ id: "b5a156a4-07a8-424f-8795-08ac26fce423" }], rowCount: 1 };
       }
+      if (text.includes("SELECT role, pos_terminal, default_float_amount, device_mode")) {
+        return {
+          rows: [{
+            role: "POS",
+            pos_terminal: "POS 1",
+            default_float_amount: "1500000",
+            device_mode: "PHYSICAL_POS",
+          }],
+          rowCount: 1,
+        };
+      }
       if (text.includes("UPDATE store_shelf_inventory")) {
         return { rows: [{ current_qty: "4" }], rowCount: 1 };
       }
@@ -235,7 +246,36 @@ describe("authentication and role boundaries", () => {
       expect.stringContaining("FOR UPDATE OF stock, product"),
       [pos.store_id, [forecastProductId]],
     );
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "SELECT role, pos_terminal, default_float_amount, device_mode",
+      ),
+      [pos.id],
+    );
     expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("returns a locally renderable VietQR payload without an image service", async () => {
+    vi.stubEnv("VIETQR_BANK_BIN", "970422");
+    vi.stubEnv("VIETQR_ACCOUNT_NO", "1234567890");
+    vi.stubEnv("VIETQR_ACCOUNT_NAME", "MAXIDI STORE");
+    const login = await request(app).post("/api/auth/login").send({
+      username: "pos001",
+      password: "correct-password",
+    });
+    const response = await request(app)
+      .post("/api/pos/checkout")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({
+        payment_method: "VIETQR",
+        items: [{ product_id: forecastProductId, qty: 1 }],
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.vietqr_configured).toBe(true);
+    expect(response.body.vietqr_payload).toMatch(/^00020101021238/);
+    expect(response.body.vietqr_payload).toMatch(/6304[0-9A-F]{4}$/);
+    expect(response.body.vietqr_image_url).toBeUndefined();
   });
 
   it("supports partial POS refunds while restoring inventory in the transaction", async () => {

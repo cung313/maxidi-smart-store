@@ -285,12 +285,12 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
           OutlinedButton.icon(
             onPressed: () => _selectDate(start: true),
             icon: const Icon(Icons.calendar_today_outlined),
-            label: Text('Từ ${_dateString(_from)}'),
+            label: Text('Từ ${formatDateVn(_dateString(_from))}'),
           ),
           OutlinedButton.icon(
             onPressed: () => _selectDate(start: false),
             icon: const Icon(Icons.event_outlined),
-            label: Text('Đến ${_dateString(_to)}'),
+            label: Text('Đến ${formatDateVn(_dateString(_to))}'),
           ),
           IconButton(
             onPressed: _reload,
@@ -361,7 +361,7 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                               return SideTitleWidget(
                                 meta: meta,
                                 child: Text(
-                                  textOf(rows[index], 'date').substring(5),
+                                  formatDateVn(textOf(rows[index], 'date')),
                                   style: const TextStyle(fontSize: 9),
                                 ),
                               );
@@ -395,7 +395,7 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                       for (final row in rows)
                         DataRow(
                           cells: [
-                            DataCell(Text(textOf(row, 'date'))),
+                            DataCell(Text(formatDateVn(textOf(row, 'date')))),
                             DataCell(Text(money(numberOf(row, 'total_sales')))),
                             DataCell(
                               Text(
@@ -456,7 +456,9 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
         child: OutlinedButton.icon(
           onPressed: _selectWeek,
           icon: const Icon(Icons.calendar_view_week_outlined),
-          label: Text('Tuần bắt đầu ${_dateString(_weekStart)} (Thứ Hai)'),
+          label: Text(
+            'Tuần bắt đầu ${formatDateVn(_dateString(_weekStart))} (Thứ Hai)',
+          ),
         ),
       ),
       Expanded(
@@ -550,18 +552,56 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                   'Theo ngày · tuần này so với cùng thứ tuần trước',
                   style: TextStyle(fontWeight: FontWeight.w700),
                 ),
-                for (final day in days)
-                  ListTile(
-                    dense: true,
-                    title: Text(textOf(day, 'date')),
-                    subtitle: Text(
-                      'Hủy ${money(numberOf(day, 'write_off_amount'))} · giảm ${money(numberOf(day, 'discount_amount'))} · ${numberOf(day, 'customer_count').toInt()} hóa đơn',
-                    ),
-                    trailing: Text(
-                      '${money(numberOf(day, 'total_sales'))}\n${day['wow_pct'] == null ? '—' : '${numberOf(day, 'wow_pct')}%'}',
-                      textAlign: TextAlign.right,
-                    ),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: DataTable(
+                    headingRowHeight: 40,
+                    dataRowMinHeight: 38,
+                    dataRowMaxHeight: 44,
+                    columns: const [
+                      DataColumn(label: Text('Ngày')),
+                      DataColumn(label: Text('Tuần này'), numeric: true),
+                      DataColumn(label: Text('Tuần trước'), numeric: true),
+                      DataColumn(label: Text('WoW %')),
+                      DataColumn(label: Text('Hủy'), numeric: true),
+                      DataColumn(label: Text('Giảm giá'), numeric: true),
+                      DataColumn(label: Text('Hóa đơn'), numeric: true),
+                    ],
+                    rows: [
+                      for (final day in days)
+                        DataRow(
+                          cells: [
+                            DataCell(Text(formatDateVn(textOf(day, 'date')))),
+                            DataCell(Text(money(numberOf(day, 'total_sales')))),
+                            DataCell(
+                              Text(money(numberOf(day, 'last_week_sales'))),
+                            ),
+                            DataCell(
+                              Text(
+                                day['wow_pct'] == null
+                                    ? '—'
+                                    : '${numberOf(day, 'wow_pct')}%',
+                              ),
+                            ),
+                            DataCell(
+                              Text(money(numberOf(day, 'write_off_amount'))),
+                            ),
+                            DataCell(
+                              Text(money(numberOf(day, 'discount_amount'))),
+                            ),
+                            DataCell(
+                              Text(
+                                numberOf(
+                                  day,
+                                  'customer_count',
+                                ).toInt().toString(),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
                   ),
+                ),
                 const SizedBox(height: 12),
                 const Text(
                   'Tỷ lệ bán và đề xuất nhập hàng',
@@ -1208,7 +1248,7 @@ class _TransferDialogState extends ConsumerState<_TransferDialog> {
               label: Text(
                 _expirationDate == null
                     ? 'Hạn dùng (tùy chọn)'
-                    : 'Hạn dùng ${_dateString(_expirationDate!)}',
+                    : 'Hạn dùng ${formatDateVn(_dateString(_expirationDate!))}',
               ),
             ),
           ),
@@ -1251,6 +1291,7 @@ class _GoodsIssueScreenState extends ConsumerState<GoodsIssueScreen> {
   List<Json> _issues = [];
   String? _storeId;
   String? _productId;
+  final _productSearch = TextEditingController();
   final _qty = TextEditingController();
   final _reason = TextEditingController(text: 'Hủy hàng hư hỏng');
   bool _busy = false;
@@ -1267,6 +1308,7 @@ class _GoodsIssueScreenState extends ConsumerState<GoodsIssueScreen> {
   void dispose() {
     _qty.dispose();
     _reason.dispose();
+    _productSearch.dispose();
     super.dispose();
   }
 
@@ -1354,78 +1396,149 @@ class _GoodsIssueScreenState extends ConsumerState<GoodsIssueScreen> {
         title: 'Hủy hàng / Write Off',
         subtitle: 'Ghi nhận hư hỏng, trừ tồn kho và lưu chứng từ.',
       ),
-      if (ref.watch(authControllerProvider).role == 'ADMIN')
-        DropdownButtonFormField<String>(
-          initialValue: _storeId,
-          decoration: const InputDecoration(labelText: 'Cửa hàng'),
-          items: [
-            for (final store in _stores)
-              DropdownMenuItem(
-                value: textOf(store, 'id'),
-                child: Text(
-                  '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final columns = constraints.maxWidth >= 1100
+              ? 3
+              : constraints.maxWidth >= 680
+              ? 2
+              : 1;
+          final fieldWidth =
+              (constraints.maxWidth - (columns - 1) * 12) / columns;
+          return Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            children: [
+              if (ref.watch(authControllerProvider).role == 'ADMIN')
+                SizedBox(
+                  width: fieldWidth,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _storeId,
+                    decoration: const InputDecoration(labelText: 'Cửa hàng'),
+                    items: [
+                      for (final store in _stores)
+                        DropdownMenuItem(
+                          value: textOf(store, 'id'),
+                          child: Text(
+                            '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) => setState(() {
+                      _storeId = value;
+                      _load();
+                    }),
+                  ),
+                ),
+              SizedBox(
+                width: fieldWidth,
+                child: MaxidiSmartSearchBar(
+                  controller: _productSearch,
+                  items: _inventory,
+                  hintText: 'Tìm PLU, tên hoặc barcode',
+                  onSelected: (product) => setState(
+                    () => _productId = textOf(product, 'product_id'),
+                  ),
                 ),
               ),
-          ],
-          onChanged: (value) => setState(() {
-            _storeId = value;
-            _load();
-          }),
-        ),
-      const SizedBox(height: 8),
-      DropdownButtonFormField<String>(
-        initialValue: _productId,
-        decoration: const InputDecoration(labelText: 'Sản phẩm có tồn kho'),
-        items: [
-          for (final product in _inventory)
-            DropdownMenuItem(
-              value: textOf(product, 'product_id'),
-              child: Text(
-                '${textOf(product, 'plu')} · ${textOf(product, 'name')} · ${numberOf(product, 'current_qty')} ${textOf(product, 'uom')}',
+              SizedBox(
+                width: fieldWidth,
+                child: TextField(
+                  controller: _qty,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(labelText: 'Số lượng hủy'),
+                ),
               ),
-            ),
-        ],
-        onChanged: (value) => setState(() => _productId = value),
-      ),
-      TextField(
-        controller: _qty,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        decoration: const InputDecoration(labelText: 'Số lượng hủy'),
-      ),
-      TextField(
-        controller: _reason,
-        decoration: const InputDecoration(labelText: 'Lý do / ghi chú'),
-      ),
-      const SizedBox(height: 10),
-      FilledButton.icon(
-        onPressed: _busy ? null : _postIssue,
-        icon: const Icon(Icons.delete_sweep_outlined),
-        label: const Text('Ghi nhận Write Off'),
+              SizedBox(
+                width: fieldWidth,
+                child: TextField(
+                  controller: _reason,
+                  decoration: const InputDecoration(
+                    labelText: 'Lý do / ghi chú',
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: fieldWidth,
+                child: FilledButton.icon(
+                  onPressed: _busy ? null : _postIssue,
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                  label: const Text('Ghi nhận Write Off'),
+                ),
+              ),
+            ],
+          );
+        },
       ),
       const SizedBox(height: 18),
-      Text(
-        'Phiếu gần đây (${_issues.length})',
-        style: Theme.of(context).textTheme.titleLarge,
-      ),
-      for (final issue in _issues)
-        Card(
-          child: ExpansionTile(
-            title: Text(
-              '${textOf(issue, 'doc_no')} · ${textOf(issue, 'issue_date')}',
-            ),
-            subtitle: Text(
-              '${textOf(issue, 'remarks')} · ${money(numberOf(issue, 'total_amount'))} · ${textOf(issue, 'status')}',
-            ),
-            children: [
-              for (final item in asJsonList(issue['items']))
-                ListTile(
-                  dense: true,
-                  title: Text(
-                    '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
-                  ),
-                  trailing: Text(
-                    '${numberOf(item, 'qty')} ${textOf(item, 'uom')}',
-                  ),
+      Text('Phiếu gần đây (${_issues.length})'),
+      if (_issues.isNotEmpty)
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: DataTable(
+            headingRowHeight: 38,
+            dataRowMinHeight: 38,
+            dataRowMaxHeight: 44,
+            columns: const [
+              DataColumn(label: Text('Chứng từ')),
+              DataColumn(label: Text('Ngày')),
+              DataColumn(label: Text('Lý do')),
+              DataColumn(label: Text('Giá trị'), numeric: true),
+              DataColumn(label: Text('Trạng thái')),
+              DataColumn(label: Text('Chi tiết')),
+            ],
+            rows: [
+              for (final issue in _issues)
+                DataRow(
+                  cells: [
+                    DataCell(Text(textOf(issue, 'doc_no'))),
+                    DataCell(Text(formatDateVn(textOf(issue, 'issue_date')))),
+                    DataCell(Text(textOf(issue, 'remarks'))),
+                    DataCell(Text(money(numberOf(issue, 'total_amount')))),
+                    DataCell(Text(textOf(issue, 'status'))),
+                    DataCell(
+                      IconButton(
+                        tooltip: 'Xem mặt hàng',
+                        icon: const Icon(Icons.visibility_outlined),
+                        onPressed: () => showDialog<void>(
+                          context: context,
+                          builder: (context) => AlertDialog(
+                            title: Text(textOf(issue, 'doc_no')),
+                            content: SizedBox(
+                              width: 520,
+                              child: SingleChildScrollView(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    for (final item in asJsonList(
+                                      issue['items'],
+                                    ))
+                                      ListTile(
+                                        dense: true,
+                                        title: Text(
+                                          '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
+                                        ),
+                                        trailing: Text(
+                                          '${numberOf(item, 'qty')} ${textOf(item, 'uom')}',
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(context),
+                                child: const Text('Đóng'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
             ],
           ),

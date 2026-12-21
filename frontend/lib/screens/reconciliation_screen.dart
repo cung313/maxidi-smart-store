@@ -149,7 +149,7 @@ class _StoreCashRegisterScreenState
       'MAXIDI · PHIẾU KẾT CA',
       'Cửa hàng: ${storeCode?.isNotEmpty == true ? storeCode : 'Không có trong hồ sơ'}'
           ' · ${storeName?.isNotEmpty == true ? storeName : 'Không có trong hồ sơ'}',
-      'Ngày: ${_dateToday()}',
+      'Ngày: ${formatDateVn(_dateToday())}',
       'Tiền đầu ca: ${_amount(_starting) == null ? '—' : money(_amount(_starting)!)}',
       'Tiền kiểm két cuối ca: ${_amount(_ending) == null ? '—' : money(_amount(_ending)!)}',
       'Tiền mặt thu ròng: ${_netCash == null ? '—' : money(_netCash!)}',
@@ -223,7 +223,10 @@ class _StoreCashRegisterScreenState
                     ? storeName!
                     : 'Không có trong hồ sơ tài khoản',
               ),
-              _ReadOnlyValue(label: 'Ngày kết ca', value: _dateToday()),
+              _ReadOnlyValue(
+                label: 'Ngày kết ca',
+                value: formatDateVn(_dateToday()),
+              ),
             ],
           ),
         ),

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import '../core/api_client.dart';
 import '../core/auth_controller.dart' show authControllerProvider;
@@ -252,11 +253,14 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     }
   }
 
-  Future<void> _checkout() async {
+  Future<void> _checkoutWithPayment(String paymentMethod) async {
     if (_cart.isEmpty || _loading) return;
     final discount = _discountValue;
     final cash = double.tryParse(_cashReceived.text) ?? _cashTotal;
-    setState(() => _loading = true);
+    setState(() {
+      _payment = paymentMethod;
+      _loading = true;
+    });
     try {
       final response = await ref
           .read(apiClientProvider)
@@ -264,10 +268,14 @@ class _PosScreenState extends ConsumerState<PosScreen> {
           .post<Json>(
             '/api/pos/checkout',
             data: {
-              'payment_method': _payment,
-              'pos_terminal': 'POS 1',
+              'payment_method': paymentMethod,
+              'pos_terminal': textOf(
+                ref.read(authControllerProvider).user ?? {},
+                'pos_terminal',
+                'POS 1',
+              ),
               'discount_amount': discount,
-              if (_payment == 'CASH') 'cash_received': cash,
+              if (paymentMethod == 'CASH') 'cash_received': cash,
               'items': _cart.values
                   .map(
                     (line) => {
@@ -301,6 +309,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
 
   Future<void> _showPendingQr(Json transaction) async {
     final configured = transaction['vietqr_configured'] == true;
+    final payload = textOf(transaction, 'vietqr_payload');
     final confirmed = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -315,14 +324,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
               const SizedBox(height: 8),
               Text(money(numberOf(transaction, 'total_amount'))),
               const SizedBox(height: 14),
-              if (configured && transaction['vietqr_image_url'] is String)
-                Image.network(
-                  textOf(transaction, 'vietqr_image_url'),
-                  width: 220,
-                  height: 220,
-                  errorBuilder: (_, _, _) =>
-                      const Text('Không tải được mã QR.'),
-                )
+              if (configured && payload.isNotEmpty)
+                QrImageView(data: payload, size: 220)
               else
                 const Text(
                   'Chưa cấu hình VietQR. Giao dịch vẫn đang chờ xác nhận.',
@@ -343,7 +346,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
           FilledButton.icon(
             onPressed: configured ? () => Navigator.pop(context, true) : null,
             icon: const Icon(Icons.verified_outlined),
-            label: const Text('Đã nhận tiền'),
+            label: const Text('Xác nhận đã nhận chuyển khoản'),
           ),
         ],
       ),
@@ -376,6 +379,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
 
   Future<void> _showReceipt(Json receipt) async {
     final auth = ref.read(authControllerProvider);
+    final user = auth.user ?? {};
     final storeCode = textOf(
       auth.user ?? {},
       'store_code',
@@ -388,7 +392,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     final text = StringBuffer()
       ..writeln('!M MAXIDI')
       ..writeln('$storeCode · $storeName')
-      ..writeln('POS 1')
+      ..writeln(textOf(user, 'pos_terminal', 'MS'))
       ..writeln('Hóa đơn: ${textOf(receipt, 'tx_number')}')
       ..writeln('--------------------------------');
     for (final item in items) {
@@ -548,8 +552,10 @@ class _PosScreenState extends ConsumerState<PosScreen> {
       Row(
         children: [
           Expanded(
-            child: TextField(
+            child: MaxidiSmartSearchBar(
               controller: _search,
+              items: _products,
+              hintText: 'Quét mã vạch hoặc tìm PLU, tên, barcode',
               onChanged: (_) {
                 _searchTimer?.cancel();
                 _searchTimer = Timer(
@@ -558,15 +564,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                 );
               },
               onSubmitted: (value) => _lookup(value, mode: 'PLU'),
-              decoration: InputDecoration(
-                hintText: 'Quét mã vạch hoặc tìm PLU / tên sản phẩm',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: IconButton(
-                  tooltip: 'Quét bằng camera',
-                  onPressed: _openCamera,
-                  icon: const Icon(Icons.qr_code_scanner),
-                ),
-              ),
+              onSelected: (product) => unawaited(_addToCart(product)),
             ),
           ),
           const SizedBox(width: 8),
@@ -715,7 +713,34 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                   style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                 ),
               ),
-              const Chip(label: Text('Đầu ca 3.000.000 ₫')),
+              Builder(
+                builder: (context) {
+                  final user = ref.watch(authControllerProvider).user ?? {};
+                  final isPos = textOf(user, 'role') == 'POS';
+                  final physical =
+                      isPos && textOf(user, 'device_mode') == 'PHYSICAL_POS';
+                  final float = physical
+                      ? numberOf(user, 'default_float_amount', 1500000)
+                      : 0.0;
+                  final label = !isPos
+                      ? 'Tài khoản quản lý cửa hàng'
+                      : physical
+                      ? 'Đầu ca ${money(float)}'
+                      : 'Giả lập điện thoại — chưa gắn két máy POS thật';
+                  return ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 250),
+                    child: Chip(
+                      avatar: const Icon(Icons.account_balance_wallet_outlined),
+                      label: Text(label, softWrap: true),
+                      backgroundColor: !isPos
+                          ? const Color(0xfff1f5f9)
+                          : physical
+                          ? const Color(0xffe0f2fe)
+                          : const Color(0xfffce7f3),
+                    ),
+                  );
+                },
+              ),
             ],
           ),
           const Divider(height: 18),
@@ -769,20 +794,51 @@ class _PosScreenState extends ConsumerState<PosScreen> {
             ],
           ),
           const SizedBox(height: 6),
-          Wrap(
-            spacing: 8,
-            children: [
-              ChoiceChip(
-                label: const Text('Tiền mặt'),
-                selected: _payment == 'CASH',
-                onSelected: (_) => setState(() => _payment = 'CASH'),
-              ),
-              ChoiceChip(
-                label: const Text('VietQR'),
-                selected: _payment == 'VIETQR',
-                onSelected: (_) => setState(() => _payment = 'VIETQR'),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxWidth < 480;
+              final buttons = [
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(54),
+                    backgroundColor: const Color(0xff0284c7),
+                  ),
+                  onPressed: _loading || _cart.isEmpty
+                      ? null
+                      : () => _checkoutWithPayment('CASH'),
+                  icon: const Icon(Icons.payments_outlined),
+                  label: Text('Tiền mặt · ${money(_cashTotal)}'),
+                ),
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(54),
+                    foregroundColor: const Color(0xff9d174d),
+                    backgroundColor: const Color(0xfffce7f3),
+                  ),
+                  onPressed: _loading || _cart.isEmpty
+                      ? null
+                      : () => _checkoutWithPayment('VIETQR'),
+                  icon: const Icon(Icons.qr_code_2),
+                  label: const Text('Chuyển khoản (VietQR)'),
+                ),
+              ];
+              return compact
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        buttons[0],
+                        const SizedBox(height: 8),
+                        buttons[1],
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: buttons[0]),
+                        const SizedBox(width: 8),
+                        Expanded(child: buttons[1]),
+                      ],
+                    );
+            },
           ),
           const SizedBox(height: 6),
           Text('Tạm tính: ${money(_subtotal)} · VAT V08 đã gồm trong giá'),
@@ -793,20 +849,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
               context,
             ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
           ),
-          const SizedBox(height: 8),
-          FilledButton.icon(
-            onPressed: _loading || _cart.isEmpty ? null : _checkout,
-            icon: _loading
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.payments_outlined),
-            label: Text(
-              _payment == 'CASH' ? 'Thanh toán tiền mặt' : 'Tạo mã VietQR',
-            ),
-          ),
         ],
       ),
     ),
@@ -814,44 +856,58 @@ class _PosScreenState extends ConsumerState<PosScreen> {
 
   Widget _shiftView() {
     final summary = _summary ?? {};
+    final user = ref.watch(authControllerProvider).user ?? {};
+    final physical =
+        textOf(user, 'role') == 'POS' &&
+        textOf(user, 'device_mode') == 'PHYSICAL_POS';
+    final startingDrawer = physical
+        ? numberOf(user, 'default_float_amount', 1500000)
+        : 0.0;
     return ListView(
       padding: const EdgeInsets.only(top: 8),
       children: [
-        const Card(
-          child: ListTile(
-            leading: Icon(Icons.account_balance_wallet_outlined),
-            title: Text('Tiền đầu ca'),
-            trailing: Text(
-              '3.000.000 ₫',
-              style: TextStyle(fontWeight: FontWeight.w800),
-            ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: DataTable(
+            headingRowHeight: 40,
+            dataRowMinHeight: 38,
+            dataRowMaxHeight: 44,
+            columns: const [
+              DataColumn(label: Text('Chỉ số')),
+              DataColumn(label: Text('Giá trị'), numeric: true),
+            ],
+            rows: [
+              DataRow(
+                cells: [
+                  const DataCell(Text('Tiền đầu ca')),
+                  DataCell(Text(money(startingDrawer))),
+                ],
+              ),
+              for (final entry in <(String, String)>[
+                ('Doanh thu ca', money(numberOf(summary, 'total_sales'))),
+                (
+                  'Số hóa đơn',
+                  numberOf(summary, 'bill_count').toInt().toString(),
+                ),
+                ('Tiền mặt', money(numberOf(summary, 'cash_total'))),
+                ('VietQR', money(numberOf(summary, 'qr_total'))),
+                ('Giảm giá', money(numberOf(summary, 'discount_total'))),
+                (
+                  'Số lượng đã bán',
+                  numberOf(summary, 'items_sold_count').toInt().toString(),
+                ),
+                (
+                  'Giá trị giỏ trung bình',
+                  money(numberOf(summary, 'average_basket')),
+                ),
+                ('Trạng thái ca', textOf(summary, 'status', 'Open')),
+              ])
+                DataRow(
+                  cells: [DataCell(Text(entry.$1)), DataCell(Text(entry.$2))],
+                ),
+            ],
           ),
         ),
-        for (final entry in <(String, String)>[
-          ('Doanh thu ca', money(numberOf(summary, 'total_sales'))),
-          ('Số hóa đơn', numberOf(summary, 'bill_count').toInt().toString()),
-          ('Tiền mặt', money(numberOf(summary, 'cash_total'))),
-          ('VietQR', money(numberOf(summary, 'qr_total'))),
-          ('Giảm giá', money(numberOf(summary, 'discount_total'))),
-          (
-            'Số lượng đã bán',
-            numberOf(summary, 'items_sold_count').toInt().toString(),
-          ),
-          (
-            'Giá trị giỏ trung bình',
-            money(numberOf(summary, 'average_basket')),
-          ),
-          ('Trạng thái ca', textOf(summary, 'status', 'Open')),
-        ])
-          Card(
-            child: ListTile(
-              title: Text(entry.$1),
-              trailing: Text(
-                entry.$2,
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-            ),
-          ),
         Align(
           alignment: Alignment.centerRight,
           child: OutlinedButton.icon(
@@ -889,7 +945,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                         '${textOf(tx, 'tx_number')} · ${money(numberOf(tx, 'total_amount'))}',
                       ),
                       subtitle: Text(
-                        '${textOf(tx, 'payment_method')} · ${textOf(tx, 'payment_status')} · ${textOf(tx, 'created_at')}',
+                        '${textOf(tx, 'payment_method')} · ${textOf(tx, 'payment_status')} · ${formatDateTimeVn(textOf(tx, 'created_at'))}',
                       ),
                       trailing: pending
                           ? IconButton(

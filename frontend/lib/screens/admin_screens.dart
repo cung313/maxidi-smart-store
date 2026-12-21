@@ -183,12 +183,12 @@ class _AdminRevenueScreenState extends ConsumerState<AdminRevenueScreen> {
               OutlinedButton.icon(
                 onPressed: () => _selectDate(from: true),
                 icon: const Icon(Icons.calendar_today_outlined),
-                label: Text('Từ ${_dateValue(_from)}'),
+                label: Text('Từ ${formatDateVn(_dateValue(_from))}'),
               ),
               OutlinedButton.icon(
                 onPressed: () => _selectDate(from: false),
                 icon: const Icon(Icons.event_outlined),
-                label: Text('Đến ${_dateValue(_to)}'),
+                label: Text('Đến ${formatDateVn(_dateValue(_to))}'),
               ),
               OutlinedButton.icon(
                 onPressed: () => _export(totals, stores, products),
@@ -846,6 +846,32 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
     }
   }
 
+  Future<void> _setDeviceMode(Json user) async {
+    final nextMode = textOf(user, 'device_mode') == 'PHYSICAL_POS'
+        ? 'MOBILE_SIM'
+        : 'PHYSICAL_POS';
+    try {
+      await ref
+          .read(apiClientProvider)
+          .dio
+          .patch<Json>(
+            '/api/admin/users/${textOf(user, 'id')}/device-mode',
+            data: {'device_mode': nextMode},
+          );
+      if (mounted) {
+        _adminNotice(
+          context,
+          nextMode == 'PHYSICAL_POS'
+              ? 'Đã chuyển sang máy POS vật lý.'
+              : 'Đã chuyển sang giả lập điện thoại, không mở quỹ két.',
+        );
+        _reload();
+      }
+    } on DioException catch (error) {
+      if (mounted) _adminNotice(context, apiError(error));
+    }
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<List<Object?>>(
     future: _data,
@@ -957,17 +983,41 @@ class _AdminAccountsScreenState extends ConsumerState<AdminAccountsScreen> {
                   '${textOf(user, 'role')} · ${textOf(user, 'full_name')} · ${textOf(user, 'username')}',
                 ),
                 subtitle: Text(
-                  '${textOf(user, 'email')} · ${textOf(user, 'store_code')} ${textOf(user, 'store_name')}',
+                  '${textOf(user, 'email')} · ${textOf(user, 'store_code')} ${textOf(user, 'store_name')}'
+                  '${user['role'] == 'POS' ? ' · ${textOf(user, 'pos_terminal', 'POS 1')} · Quỹ ${money(numberOf(user, 'default_float_amount'))}' : ''}',
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (user['role'] == 'POS')
+                      Tooltip(
+                        message: textOf(user, 'device_mode') == 'PHYSICAL_POS'
+                            ? 'Chuyển sang giả lập điện thoại'
+                            : 'Chuyển sang máy POS vật lý',
+                        child: IconButton(
+                          onPressed: () => _setDeviceMode(user),
+                          icon: Icon(
+                            textOf(user, 'device_mode') == 'PHYSICAL_POS'
+                                ? Icons.phone_android_outlined
+                                : Icons.point_of_sale_outlined,
+                          ),
+                        ),
+                      ),
                     Chip(
                       label: Text(
-                        user['is_active'] == true ? 'Đang mở' : 'Đã khóa',
+                        user['role'] == 'POS'
+                            ? textOf(user, 'device_mode') == 'PHYSICAL_POS'
+                                  ? 'Máy POS thật'
+                                  : 'Giả lập'
+                            : user['is_active'] == true
+                            ? 'Đang mở'
+                            : 'Đã khóa',
                       ),
                       backgroundColor: user['is_active'] == true
-                          ? const Color(0xffe6f4f1)
+                          ? user['role'] == 'POS' &&
+                                    textOf(user, 'device_mode') == 'MOBILE_SIM'
+                                ? const Color(0xfffce7f3)
+                                : const Color(0xffe0f2fe)
                           : const Color(0xffffe8e7),
                     ),
                     IconButton(
@@ -1291,18 +1341,13 @@ class _AdminCatalogScreenState extends ConsumerState<AdminCatalogScreen> {
               runSpacing: 8,
               children: [
                 SizedBox(
-                  width: 300,
-                  child: TextField(
+                  width: 420,
+                  child: MaxidiSmartSearchBar(
                     controller: _search,
+                    items: products,
+                    onChanged: (_) => setState(() {}),
                     onSubmitted: (_) => _reload(),
-                    decoration: InputDecoration(
-                      labelText: 'Tìm PLU / tên',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: IconButton(
-                        onPressed: _reload,
-                        icon: const Icon(Icons.search),
-                      ),
-                    ),
+                    onSelected: (product) => _editProduct(groups, product),
                   ),
                 ),
                 DropdownButton<String?>(
@@ -1333,43 +1378,83 @@ class _AdminCatalogScreenState extends ConsumerState<AdminCatalogScreen> {
           ),
           const SizedBox(height: 12),
           Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-              itemCount: products.length,
-              itemBuilder: (context, index) {
-                final product = products[index];
-                final barcodes = asJsonList(
-                  product['barcodes'],
-                ).map((barcode) => textOf(barcode, 'barcode')).join(', ');
-                return Card(
-                  child: ListTile(
-                    title: Text(
-                      '${textOf(product, 'plu')} · ${textOf(product, 'name')}',
-                    ),
-                    subtitle: Text(
-                      'Dispo ${textOf(product, 'dispo_code')} · ${numberOf(product, 'qty_per_uom')} ${textOf(product, 'uom')} · ${money(numberOf(product, 'selling_price'))}'
-                      '${barcodes.isEmpty ? '' : ' · $barcodes'}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: Wrap(
-                      children: [
-                        IconButton(
-                          tooltip: 'Thêm mã vạch',
-                          onPressed: () => _addBarcode(product),
-                          icon: const Icon(Icons.qr_code_2),
-                        ),
-                        IconButton(
-                          tooltip: 'Sửa sản phẩm',
-                          onPressed: () => _editProduct(groups, product),
-                          icon: const Icon(Icons.edit_outlined),
-                        ),
-                      ],
+            child: products.isEmpty
+                ? const Center(child: Text('Không có sản phẩm phù hợp.'))
+                : SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        headingRowHeight: 40,
+                        dataRowMinHeight: 38,
+                        dataRowMaxHeight: 46,
+                        columns: const [
+                          DataColumn(label: Text('PLU')),
+                          DataColumn(label: Text('Barcode')),
+                          DataColumn(label: Text('Tên sản phẩm')),
+                          DataColumn(label: Text('Dispo')),
+                          DataColumn(label: Text('Quy cách')),
+                          DataColumn(label: Text('Giá bán'), numeric: true),
+                          DataColumn(label: Text('Trạng thái')),
+                          DataColumn(label: Text('Thao tác')),
+                        ],
+                        rows: [
+                          for (final product in products)
+                            DataRow(
+                              cells: [
+                                DataCell(Text(textOf(product, 'plu'))),
+                                DataCell(
+                                  Text(
+                                    asJsonList(product['barcodes'])
+                                        .map(
+                                          (barcode) =>
+                                              textOf(barcode, 'barcode'),
+                                        )
+                                        .join(', '),
+                                  ),
+                                ),
+                                DataCell(Text(textOf(product, 'name'))),
+                                DataCell(Text(textOf(product, 'dispo_code'))),
+                                DataCell(
+                                  Text(
+                                    '${qtyPerUom(product)} ${textOf(product, 'uom')}',
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(
+                                    money(numberOf(product, 'selling_price')),
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(
+                                    product['is_active'] == false
+                                        ? 'Ngừng bán'
+                                        : 'Đang bán',
+                                  ),
+                                ),
+                                DataCell(
+                                  Wrap(
+                                    children: [
+                                      IconButton(
+                                        tooltip: 'Thêm mã vạch',
+                                        onPressed: () => _addBarcode(product),
+                                        icon: const Icon(Icons.qr_code_2),
+                                      ),
+                                      IconButton(
+                                        tooltip: 'Sửa sản phẩm',
+                                        onPressed: () =>
+                                            _editProduct(groups, product),
+                                        icon: const Icon(Icons.edit_outlined),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
                     ),
                   ),
-                );
-              },
-            ),
           ),
         ],
       );
@@ -1512,7 +1597,7 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                         '${textOf(order, 'po_code')} · ${textOf(order, 'store_code')} ${textOf(order, 'store_name')}',
                       ),
                       subtitle: Text(
-                        '${numberOf(order, 'item_count').toInt()} dòng · Người tạo ${textOf(order, 'created_by_username')} · Ngày giao ${textOf(order, 'expected_delivery_date')}',
+                        '${numberOf(order, 'item_count').toInt()} dòng · Người tạo ${textOf(order, 'created_by_username')} · Ngày giao ${formatDateVn(textOf(order, 'expected_delivery_date'))}',
                       ),
                       trailing: Chip(label: Text(textOf(order, 'status'))),
                     ),
@@ -1619,7 +1704,7 @@ class _ShortageListState extends ConsumerState<_ShortageList> {
                   '${textOf(report, 'po_code')} · ${textOf(report, 'store_code')} ${textOf(report, 'store_name')}',
                 ),
                 subtitle: Text(
-                  '${numberOf(report, 'item_count').toInt()} mặt hàng · ${textOf(report, 'reported_by_username')} · ${textOf(report, 'created_at')}',
+                  '${numberOf(report, 'item_count').toInt()} mặt hàng · ${textOf(report, 'reported_by_username')} · ${formatDateTimeVn(textOf(report, 'created_at'))}',
                 ),
                 trailing: Chip(
                   label: Text(textOf(report, 'status')),

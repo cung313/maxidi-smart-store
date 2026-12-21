@@ -45,10 +45,14 @@ export function createAuthRouter(database: Database) {
       store_code: string | null;
       store_name: string | null;
       password_hash: string;
+      pos_terminal: string | null;
+      default_float_amount: string;
+      device_mode: "PHYSICAL_POS" | "MOBILE_SIM";
     }>(
       `SELECT account.id, account.username, account.email, account.full_name,
               account.role, account.store_id, store.store_code, store.store_name,
-              account.password_hash
+              account.password_hash, account.pos_terminal,
+              account.default_float_amount, account.device_mode
        FROM users AS account
        LEFT JOIN stores AS store ON store.id = account.store_id
        WHERE (account.username = $1 OR account.email = $1) AND account.is_active = TRUE`,
@@ -60,7 +64,14 @@ export function createAuthRouter(database: Database) {
     }
     const session = await createSession(database, user, request.header("user-agent")?.slice(0, 500) ?? null);
     if ((user.role === "MS" || user.role === "POS") && user.store_id) {
-      await openDailyRegister(database, user.store_id, user.id);
+      const isPhysicalPos = user.role === "POS" && user.device_mode === "PHYSICAL_POS";
+      await openDailyRegister(
+        database,
+        user.store_id,
+        user.id,
+        user.role === "POS" ? user.pos_terminal ?? "POS 1" : "MS",
+        isPhysicalPos ? Number(user.default_float_amount) : 0,
+      );
     }
     response.status(200).json({
       access_token: session.accessToken,
@@ -75,6 +86,9 @@ export function createAuthRouter(database: Database) {
         store_id: user.store_id,
         store_code: user.store_code,
         store_name: user.store_name,
+        pos_terminal: user.pos_terminal,
+        default_float_amount: user.default_float_amount,
+        device_mode: user.device_mode,
       },
     });
   });
@@ -113,7 +127,8 @@ export function createAuthRouter(database: Database) {
     const result = await database.query(
       `SELECT account.id, account.username, account.email, account.full_name,
               account.role, account.store_id, store.store_code, store.store_name,
-              account.is_active, account.created_at
+              account.is_active, account.created_at, account.pos_terminal,
+              account.default_float_amount, account.device_mode
        FROM users AS account
        LEFT JOIN stores AS store ON store.id = account.store_id
        WHERE account.id = $1 AND account.is_active = TRUE`,

@@ -89,14 +89,15 @@ export function createMSRouter(database: Database) {
     const result = await database.query(
       `SELECT product.id, product.plu, product.name, product.dispo_code,
               product.uom, product.qty_per_uom, product.retail_unit, product.is_weighted,
-              product.selling_price, barcode.barcode, stock.current_qty, stock.min_qty, stock.max_qty
+              product.selling_price, COALESCE(barcode.barcode, product.barcode) AS barcode,
+              stock.current_qty, stock.min_qty, stock.max_qty
        FROM products AS product
        LEFT JOIN product_barcodes AS barcode
          ON barcode.product_id = product.id AND barcode.barcode = $1
        LEFT JOIN store_shelf_inventory AS stock
          ON stock.product_id = product.id AND stock.store_id = $2
        WHERE product.is_active = TRUE
-         AND (barcode.id IS NOT NULL OR product.plu = $3)
+         AND (barcode.id IS NOT NULL OR product.barcode = $1 OR product.plu = $3)
        LIMIT 1`,
       [code, request.principal!.storeId, lookupCode],
     );
@@ -105,8 +106,8 @@ export function createMSRouter(database: Database) {
     response.json({
       ...product,
       scanned_code: code,
-      weighed_qty: weighted?.qty ?? null,
-      ...(weighted ? { scan_mode: "WEIGHT_TAG" } : {}),
+      weighed_qty: weighted && product.barcode !== code ? weighted.qty : null,
+      ...(weighted && product.barcode !== code ? { scan_mode: "WEIGHT_TAG" } : {}),
     });
   });
 
@@ -116,7 +117,8 @@ export function createMSRouter(database: Database) {
     const result = await database.query(
       `SELECT product.id, product.plu, product.name, product.dispo_code,
               product.uom, product.qty_per_uom, product.retail_unit, product.is_weighted,
-              product.selling_price, stock.current_qty, stock.min_qty, stock.max_qty,
+              product.selling_price, COALESCE(barcode.barcode, product.barcode) AS barcode,
+              stock.current_qty, stock.min_qty, stock.max_qty,
               dispo.lead_time_days,
               stock.shelf_location, status.fill_percent AS fill_percentage,
               status.status_color, status.in_transit_qty, status.suggested_uom_qty
@@ -126,10 +128,17 @@ export function createMSRouter(database: Database) {
          ON stock.product_id = product.id AND stock.store_id = $1
        LEFT JOIN v_store_shelf_status AS status
          ON status.product_id = product.id AND status.store_id = $1
+       LEFT JOIN LATERAL (
+         SELECT product_barcode.barcode
+         FROM product_barcodes AS product_barcode
+         WHERE product_barcode.product_id = product.id
+         ORDER BY product_barcode.is_primary DESC, product_barcode.created_at
+         LIMIT 1
+       ) AS barcode ON TRUE
        WHERE product.is_active = TRUE
          AND ($2::TEXT IS NULL OR product.dispo_code = $2)
          AND ($3::TEXT IS NULL OR product.plu ILIKE '%' || $3 || '%'
-              OR product.name ILIKE '%' || $3 || '%')
+              OR unaccent(LOWER(product.name)) LIKE unaccent(LOWER('%' || $3 || '%')))
        ORDER BY product.name LIMIT 1000`,
       [request.principal!.storeId, dispoCode ?? null, search || null],
     );
@@ -196,17 +205,27 @@ export function createMSRouter(database: Database) {
       throw new HttpError(400, "status_color must be RED, YELLOW, or GREEN", "VALIDATION_ERROR");
     }
     const result = await database.query(
-      `SELECT status.*, product.uom, product.qty_per_uom, product.dispo_code,
+      `SELECT status.*, product.uom,
+              COALESCE(NULLIF(product.qty_per_uom, 0), 1) AS qty_per_uom,
+              product.dispo_code, product.selling_price,
+              COALESCE(barcode.barcode, product.barcode) AS barcode,
               dispo.lead_time_days,
               status.fill_percent AS fill_percentage
        FROM v_store_shelf_status AS status
        JOIN products AS product ON product.id = status.product_id
        JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
+       LEFT JOIN LATERAL (
+         SELECT product_barcode.barcode
+         FROM product_barcodes AS product_barcode
+         WHERE product_barcode.product_id = product.id
+         ORDER BY product_barcode.is_primary DESC, product_barcode.created_at
+         LIMIT 1
+       ) AS barcode ON TRUE
        WHERE status.store_id = $1
          AND ($2::TEXT IS NULL OR product.dispo_code = $2)
          AND ($3::TEXT IS NULL OR status.status_color = $3)
          AND ($4::TEXT IS NULL OR product.plu ILIKE '%' || $4 || '%'
-              OR product.name ILIKE '%' || $4 || '%')
+              OR unaccent(LOWER(product.name)) LIKE unaccent(LOWER('%' || $4 || '%')))
        ORDER BY product.dispo_code, product.name`,
       [request.principal!.storeId, dispoCode ?? null, color ?? null, search || null],
     );
@@ -307,7 +326,8 @@ export function createMSRouter(database: Database) {
        )
        SELECT stock.store_id, product.id AS product_id, product.plu, product.name,
               product.dispo_code,
-              stock.current_qty, stock.min_qty, stock.max_qty, product.qty_per_uom,
+              stock.current_qty, stock.min_qty, stock.max_qty,
+              COALESCE(NULLIF(product.qty_per_uom, 0), 1) AS qty_per_uom,
               dispo.lead_time_days,
               COALESCE(sales.qty_sold / 30.0, 0)::NUMERIC(10,2) AS avg_daily_sales,
               COALESCE(transit.in_transit_qty, 0)::NUMERIC(12,2) AS in_transit_qty
@@ -401,7 +421,8 @@ export function createMSRouter(database: Database) {
       const products = await client.query<{
         id: string; qty_per_uom: string; lead_time_days: number;
       }>(
-        `SELECT product.id, product.qty_per_uom, dispo.lead_time_days
+        `SELECT product.id, COALESCE(NULLIF(product.qty_per_uom, 0), 1) AS qty_per_uom,
+                dispo.lead_time_days
          FROM products AS product
          JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
          WHERE product.id = ANY($1::UUID[]) AND product.is_active = TRUE

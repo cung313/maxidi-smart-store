@@ -24,6 +24,55 @@ String textOf(Json json, String key, [String fallback = '']) =>
 String money(double value) =>
     '${value.round().toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (match) => '.')} ₫';
 
+double qtyPerUom(Json json) {
+  final quantity = numberOf(json, 'qty_per_uom', 1);
+  return quantity > 0 ? quantity : 1;
+}
+
+String formatDateVn(String value) => _formatVnDate(value, includeTime: false);
+
+String formatDateTimeVn(String value) =>
+    _formatVnDate(value, includeTime: true);
+
+String _formatVnDate(String value, {required bool includeTime}) {
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return '';
+  try {
+    final dateOnly = RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(trimmed);
+    final parsed = DateTime.parse(trimmed);
+    final date = dateOnly ? parsed : parsed.toLocal();
+    final day = date.day.toString().padLeft(2, '0');
+    final month = date.month.toString().padLeft(2, '0');
+    final year = date.year.toString().padLeft(4, '0');
+    if (!includeTime || dateOnly) return '$day/$month/$year';
+    final hour = date.hour.toString().padLeft(2, '0');
+    final minute = date.minute.toString().padLeft(2, '0');
+    return '$hour:$minute $day/$month/$year';
+  } on FormatException {
+    return value;
+  }
+}
+
+String normalizeVietnamese(String value) {
+  final lower = value.toLowerCase();
+  const groups = <String, String>{
+    'a': 'àáạảãâầấậẩẫăằắặẳẵ',
+    'e': 'èéẹẻẽêềếệểễ',
+    'i': 'ìíịỉĩ',
+    'o': 'òóọỏõôồốộổỗơờớợởỡ',
+    'u': 'ùúụủũưừứựửữ',
+    'y': 'ỳýỵỷỹ',
+    'd': 'đ',
+  };
+  final accents = <int, String>{
+    for (final entry in groups.entries)
+      for (final rune in entry.value.runes) rune: entry.key,
+  };
+  return String.fromCharCodes(
+    lower.runes.map((rune) => accents[rune]?.runes.first ?? rune),
+  );
+}
+
 String apiError(Object error) {
   if (error is DioException) {
     final data = error.response?.data;

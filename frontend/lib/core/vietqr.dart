@@ -15,9 +15,9 @@ String buildVietQrPayload({
       .trim();
   final merchantAccount =
       _tlv('00', 'A000000727') +
-      _tlv('01', bankId.trim()) +
-      _tlv('02', accountNo.trim()) +
-      _tlv('03', 'QRIBFTTA');
+      _tlv('01', '11') +
+      _tlv('02', bankId.trim()) +
+      _tlv('03', accountNo.trim());
   final additionalData = _tlv('08', 'MAXIDI POS');
   final merchantNameField = merchantName.isEmpty
       ? ''

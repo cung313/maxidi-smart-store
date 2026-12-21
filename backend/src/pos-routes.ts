@@ -40,17 +40,41 @@ function localDateSql() {
   return "(NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE";
 }
 
-function vietQrImageUrl(txNumber: string, amount: number) {
+function vietQrPayload(txNumber: string, amount: number) {
   const { VIETQR_BANK_BIN: bankBin, VIETQR_ACCOUNT_NO: accountNo, VIETQR_ACCOUNT_NAME: accountName } = process.env;
-  if (!bankBin || !accountNo) return { vietqr_configured: false, vietqr_image_url: null };
-  const params = new URLSearchParams({
-    amount: String(Math.round(amount)),
-    addInfo: txNumber,
-    ...(accountName ? { accountName } : {}),
-  });
+  if (!bankBin || !accountNo) return { vietqr_configured: false, vietqr_payload: null };
+  const tlv = (tag: string, value: string) =>
+    `${tag}${Buffer.byteLength(value, "utf8").toString().padStart(2, "0")}${value}`;
+  const accountNameAscii = (accountName ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/gi, "D")
+    .toUpperCase()
+    .replace(/[^A-Z0-9 ]/g, "")
+    .trim()
+    .slice(0, 25);
+  const merchantAccount =
+    tlv("00", "A000000727") +
+    tlv("01", "11") +
+    tlv("02", bankBin.trim()) +
+    tlv("03", accountNo.trim());
+  const additionalData = tlv("08", txNumber);
+  const payload =
+    `${tlv("00", "01")}${tlv("01", "12")}${tlv("38", merchantAccount)}` +
+    `${tlv("52", "0000")}${tlv("53", "704")}${tlv("54", String(Math.round(amount)))}` +
+    `${tlv("58", "VN")}${accountNameAscii ? tlv("59", accountNameAscii) : ""}` +
+    `${tlv("62", additionalData)}6304`;
+  let crc = 0xffff;
+  for (const byte of Buffer.from(payload, "utf8")) {
+    crc ^= byte << 8;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc & 0x8000) !== 0 ? (crc << 1) ^ 0x1021 : crc << 1;
+      crc &= 0xffff;
+    }
+  }
   return {
     vietqr_configured: true,
-    vietqr_image_url: `https://img.vietqr.io/image/${encodeURIComponent(bankBin)}-${encodeURIComponent(accountNo)}-compact2.png?${params}`,
+    vietqr_payload: `${payload}${crc.toString(16).toUpperCase().padStart(4, "0")}`,
   };
 }
 
@@ -64,28 +88,32 @@ export function createPosRouter(database: Database) {
       throw new HttpError(400, "A barcode, PLU, or product name is required", "VALIDATION_ERROR");
     }
     const weighted = calculateWeightedEan(query);
-    const code = weighted?.plu ?? query;
     const result = await database.query(
       `SELECT product.id, product.plu, product.name, product.uom, product.is_weighted,
-              product.selling_price, barcode.barcode, stock.current_qty,
+              product.selling_price, barcode.barcode, product.barcode AS product_barcode,
+              stock.current_qty,
               (product.selling_price IS NULL OR product.selling_price <= 0) AS missing_price
        FROM products AS product
        LEFT JOIN product_barcodes AS barcode ON barcode.product_id = product.id
        LEFT JOIN store_shelf_inventory AS stock
          ON stock.product_id = product.id AND stock.store_id = $1
        WHERE product.is_active = TRUE
-         AND (product.plu = $2 OR barcode.barcode = $2 OR product.barcode = $2
-              OR product.name ILIKE '%' || $3 || '%')
-       ORDER BY CASE WHEN product.plu = $2 OR barcode.barcode = $2 OR product.barcode = $2
-                     THEN 0 ELSE 1 END, product.name
+         AND (barcode.barcode = $2 OR product.barcode = $2 OR product.plu = $3)
+       ORDER BY CASE WHEN barcode.barcode = $2 OR product.barcode = $2 THEN 0
+                     WHEN product.plu = $3 THEN 1 ELSE 2 END
        LIMIT 50`,
-      [request.principal!.storeId, code, query],
+      [request.principal!.storeId, query, weighted?.plu ?? query],
     );
-    response.json(result.rows.map((row) => ({
-      ...row,
-      scanned_code: query,
-      weighed_qty: weighted?.qty ?? null,
-    })));
+    response.json(result.rows.map((row) => {
+      const exactBarcode = row.barcode === query || row.product_barcode === query;
+      const isWeighted = weighted !== null && !exactBarcode;
+      return {
+        ...row,
+        scanned_code: query,
+        weighed_qty: isWeighted ? weighted.qty : null,
+        ...(isWeighted ? { scan_mode: "WEIGHT_TAG" } : {}),
+      };
+    }));
   });
 
   router.get("/products", async (request, response) => {
@@ -95,13 +123,20 @@ export function createPosRouter(database: Database) {
     const result = await database.query(
       `SELECT product.id, product.plu, product.name, product.uom, product.dispo_code, product.is_weighted,
               product.selling_price, stock.current_qty,
+              COALESCE(product.barcode, (
+                SELECT product_barcode.barcode
+                FROM product_barcodes AS product_barcode
+                WHERE product_barcode.product_id = product.id
+                ORDER BY product_barcode.is_primary DESC, product_barcode.created_at
+                LIMIT 1
+              )) AS barcode,
               (product.selling_price IS NULL OR product.selling_price <= 0) AS missing_price
        FROM products AS product
        LEFT JOIN store_shelf_inventory AS stock
          ON stock.product_id = product.id AND stock.store_id = $1
        WHERE product.is_active = TRUE
          AND ($2::TEXT = '' OR product.plu ILIKE '%' || $2 || '%'
-              OR product.name ILIKE '%' || $2 || '%'
+              OR unaccent(LOWER(product.name)) LIKE unaccent(LOWER('%' || $2 || '%'))
               OR EXISTS (
                 SELECT 1 FROM product_barcodes AS barcode
                 WHERE barcode.product_id = product.id AND barcode.barcode ILIKE '%' || $2 || '%'
@@ -119,6 +154,22 @@ export function createPosRouter(database: Database) {
     const storeId = request.principal!.storeId!;
     const userId = request.principal!.id;
     const result = await inTransaction(database, async (client) => {
+      const account = await client.query<{
+        role: "MS" | "POS";
+        pos_terminal: string | null;
+        default_float_amount: string;
+        device_mode: "PHYSICAL_POS" | "MOBILE_SIM";
+      }>(
+        `SELECT role, pos_terminal, default_float_amount, device_mode
+         FROM users WHERE id = $1 FOR SHARE`,
+        [userId],
+      );
+      const cashier = account.rows[0];
+      if (!cashier) throw new HttpError(401, "POS account is no longer active", "UNAUTHORIZED");
+      const posTerminal = cashier.role === "POS" ? cashier.pos_terminal ?? "POS 1" : "MS";
+      const startingDrawer = cashier.role === "POS" && cashier.device_mode === "PHYSICAL_POS"
+        ? Number(cashier.default_float_amount)
+        : 0;
       const productIds = [...new Set(body.items.map((item) => item.product_id))].sort();
       const products = await lockPosInventory(client, storeId, productIds);
       const quantities = new Map<string, number>();
@@ -175,7 +226,7 @@ export function createPosRouter(database: Database) {
                  CASE WHEN $6 = 'PAID' THEN NOW() ELSE NULL END)
          RETURNING id, created_at`,
         [
-          txNumber, storeId, userId, body.pos_terminal, body.payment_method,
+          txNumber, storeId, userId, posTerminal, body.payment_method,
           body.payment_method === "CASH" ? "PAID" : "PENDING",
           amounts.subtotal, amounts.discountAmount, amounts.roundingDiff,
           amounts.vatRate, amounts.vatAmount, amounts.totalAmount,
@@ -203,6 +254,8 @@ export function createPosRouter(database: Database) {
           discountAmount: amounts.discountAmount,
           paymentMethod: "CASH",
           itemCount: lines.reduce((sum, line) => sum + line.qty, 0),
+          posTerminal,
+          startingDrawer,
         });
       }
       return {
@@ -219,7 +272,7 @@ export function createPosRouter(database: Database) {
     });
     response.status(201).json({
       ...result,
-      ...(result.payment_method === "VIETQR" ? vietQrImageUrl(result.tx_number, result.totalAmount) : {}),
+      ...(result.payment_method === "VIETQR" ? vietQrPayload(result.tx_number, result.totalAmount) : {}),
     });
   });
 
@@ -227,10 +280,10 @@ export function createPosRouter(database: Database) {
     const transactionId = parse(uuidSchema, request.params.id);
     const result = await inTransaction(database, async (client) => {
       const transaction = await client.query<{
-        id: string; store_id: string; payment_method: "CASH" | "VIETQR";
+        id: string; store_id: string; pos_terminal: string; payment_method: "CASH" | "VIETQR";
         payment_status: string; total_amount: string; discount_amount: string;
       }>(
-        `SELECT id, store_id, payment_method, payment_status, total_amount, discount_amount
+        `SELECT id, store_id, pos_terminal, payment_method, payment_status, total_amount, discount_amount
          FROM pos_transactions WHERE id = $1 AND store_id = $2 FOR UPDATE`,
         [transactionId, request.principal!.storeId],
       );
@@ -275,6 +328,8 @@ export function createPosRouter(database: Database) {
         discountAmount: Number(tx.discount_amount),
         paymentMethod: "VIETQR",
         itemCount: lines.reduce((sum, line) => sum + line.qty, 0),
+        posTerminal: tx.pos_terminal,
+        startingDrawer: 0,
       });
       return { id: tx.id, payment_status: "PAID", already_paid: false };
     });
@@ -290,9 +345,9 @@ export function createPosRouter(database: Database) {
     const result = await inTransaction(database, async (client) => {
       const txResult = await client.query<{
         id: string; store_id: string; payment_method: "CASH" | "VIETQR";
-        payment_status: string; created_at: Date;
+        payment_status: string; created_at: Date; pos_terminal: string;
       }>(
-        `SELECT id, store_id, payment_method, payment_status, created_at
+        `SELECT id, store_id, payment_method, payment_status, created_at, pos_terminal
          FROM pos_transactions WHERE id = $1 AND store_id = $2 FOR UPDATE`,
         [transactionId, request.principal!.storeId],
       );
@@ -387,8 +442,12 @@ export function createPosRouter(database: Database) {
              items_sold_count = GREATEST(items_sold_count - $6, 0),
              updated_at = NOW()
          WHERE store_id = $1 AND register_date = ($2 AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
+           AND pos_terminal = $7
          `,
-        [tx.store_id, registerDate, totalRefund, tx.payment_method, totalRefundDiscount, totalRefundQty],
+        [
+          tx.store_id, registerDate, totalRefund, tx.payment_method,
+          totalRefundDiscount, totalRefundQty, tx.pos_terminal,
+        ],
       );
       return { id: tx.id, payment_status: fullyRefunded ? "REFUNDED" : "PAID", refunded_amount: totalRefund };
     });
@@ -397,15 +456,15 @@ export function createPosRouter(database: Database) {
 
   router.get("/summary/today", async (request, response) => {
     const result = await database.query(
-      `SELECT COALESCE(total_sales, 0)::NUMERIC(14,2) AS total_sales,
-              customer_count AS bill_count,
-              COALESCE(net_cash_receipt, 0)::NUMERIC(14,2) AS cash_total,
-              COALESCE(qr_pay_total, 0)::NUMERIC(14,2) AS qr_total,
-              discount_total AS discount_total,
-              items_sold_count,
-              CASE WHEN customer_count = 0 THEN 0
-                   ELSE COALESCE(total_sales, 0) / customer_count END AS average_basket,
-              status
+      `SELECT COALESCE(SUM(total_sales), 0)::NUMERIC(14,2) AS total_sales,
+              COALESCE(SUM(customer_count), 0)::INT AS bill_count,
+              COALESCE(SUM(net_cash_receipt), 0)::NUMERIC(14,2) AS cash_total,
+              COALESCE(SUM(qr_pay_total), 0)::NUMERIC(14,2) AS qr_total,
+              COALESCE(SUM(discount_total), 0)::NUMERIC(14,2) AS discount_total,
+              COALESCE(SUM(items_sold_count), 0)::NUMERIC(14,3) AS items_sold_count,
+              CASE WHEN COALESCE(SUM(customer_count), 0) = 0 THEN 0
+                   ELSE COALESCE(SUM(total_sales), 0) / SUM(customer_count) END AS average_basket,
+              CASE WHEN BOOL_OR(status = 'Open') THEN 'Open' ELSE 'Closed' END AS status
        FROM store_cash_registers
        WHERE store_id = $1 AND register_date = ${localDateSql()}`,
       [request.principal!.storeId],

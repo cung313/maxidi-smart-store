@@ -57,21 +57,29 @@ export function splitDiscount(lines: Array<{ gross: number }>, discountAmount: n
   });
 }
 
-export async function openDailyRegister(database: Database, storeId: string, userId: string) {
+export async function openDailyRegister(
+  database: Database,
+  storeId: string,
+  userId: string,
+  posTerminal = "STORE",
+  startingDrawer = 0,
+) {
   return inTransaction(database, async (client) => {
     const result = await client.query(
-      `INSERT INTO store_cash_registers (register_date, store_id, starting_drawer, opened_by)
-       VALUES ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, $1, 3000000, $2)
-       ON CONFLICT (store_id, register_date) DO NOTHING
+      `INSERT INTO store_cash_registers
+         (register_date, store_id, pos_terminal, starting_drawer, opened_by)
+       VALUES ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, $1, $2, $3, $4)
+       ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING
        RETURNING *`,
-      [storeId, userId],
+      [storeId, posTerminal, startingDrawer, userId],
     );
     if (result.rows[0]) return result.rows[0];
     const existing = await client.query(
       `SELECT * FROM store_cash_registers
        WHERE store_id = $1 AND register_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
+         AND pos_terminal = $2
        FOR UPDATE`,
-      [storeId],
+      [storeId, posTerminal],
     );
     return existing.rows[0];
   });
@@ -143,19 +151,23 @@ export async function recordPosPayment(
     discountAmount: number;
     paymentMethod: "CASH" | "VIETQR";
     itemCount: number;
+    posTerminal: string;
+    startingDrawer: number;
   },
 ) {
   await client.query(
-    `INSERT INTO store_cash_registers (register_date, store_id, starting_drawer, opened_by)
-     VALUES ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, $1, 3000000, $2)
-     ON CONFLICT (store_id, register_date) DO NOTHING`,
-    [input.storeId, input.userId],
+    `INSERT INTO store_cash_registers
+       (register_date, store_id, pos_terminal, starting_drawer, opened_by)
+     VALUES ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, $1, $2, $3, $4)
+     ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING`,
+    [input.storeId, input.posTerminal, input.startingDrawer, input.userId],
   );
   const register = await client.query(
     `SELECT id FROM store_cash_registers
      WHERE store_id = $1 AND register_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
+       AND pos_terminal = $2
      FOR UPDATE`,
-    [input.storeId],
+    [input.storeId, input.posTerminal],
   );
   if (!register.rows[0]) throw new Error("Daily cash register was not created");
   await client.query(

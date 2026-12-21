@@ -13,3 +13,12 @@ Future<String> exportCsv(String csv, String filename) async {
   await Clipboard.setData(ClipboardData(text: csv));
   return 'Đã sao chép bảng CSV vào clipboard.';
 }
+
+Future<void> printHtmlDocument(String html) async {
+  if (!kIsWeb) {
+    throw UnsupportedError(
+      'Label printing is only available in a web browser.',
+    );
+  }
+  platform.printHtmlDocument(html);
+}

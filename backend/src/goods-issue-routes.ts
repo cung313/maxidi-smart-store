@@ -143,14 +143,15 @@ export function createGoodsIssueRouter(database: Database) {
         );
       }
       await client.query(
-        `INSERT INTO store_cash_registers (register_date, store_id, starting_drawer, opened_by)
-         VALUES ($1, $2, 3000000, $3)
-         ON CONFLICT (store_id, register_date) DO NOTHING`,
+        `INSERT INTO store_cash_registers
+           (register_date, store_id, pos_terminal, starting_drawer, opened_by)
+         VALUES ($1, $2, 'MS', 0, $3)
+         ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING`,
         [header.rows[0].issue_date, storeId, principal.id],
       );
       const register = await client.query<{ id: string }>(
         `SELECT id FROM store_cash_registers
-         WHERE store_id = $1 AND register_date = $2 FOR UPDATE`,
+        WHERE store_id = $1 AND register_date = $2 AND pos_terminal = 'MS' FOR UPDATE`,
         [storeId, header.rows[0].issue_date],
       );
       await client.query(

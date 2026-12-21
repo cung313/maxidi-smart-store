@@ -1,6 +1,7 @@
 BEGIN;
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS unaccent;
 
 CREATE TABLE IF NOT EXISTS stores (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -18,7 +19,11 @@ CREATE TABLE IF NOT EXISTS users (
     email VARCHAR(255) NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     full_name TEXT NOT NULL,
-    role VARCHAR(20) NOT NULL CHECK (role IN ('ADMIN', 'MS')),
+    role VARCHAR(20) NOT NULL CHECK (role IN ('ADMIN', 'MS', 'POS')),
+    pos_terminal VARCHAR(60),
+    default_float_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    device_mode VARCHAR(20) NOT NULL DEFAULT 'MOBILE_SIM'
+        CHECK (device_mode IN ('PHYSICAL_POS', 'MOBILE_SIM')),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -62,6 +67,7 @@ CREATE TABLE IF NOT EXISTS products (
     name TEXT NOT NULL,
     uom VARCHAR(30) NOT NULL,
     qty_per_uom NUMERIC(10, 2) NOT NULL DEFAULT 1,
+    barcode VARCHAR(64),
     retail_unit VARCHAR(20) NOT NULL DEFAULT 'sp',
     is_weighted BOOLEAN NOT NULL DEFAULT FALSE,
     cost_price NUMERIC(12, 2) NOT NULL DEFAULT 0,

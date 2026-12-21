@@ -822,9 +822,10 @@ class ShelfScreen extends ConsumerStatefulWidget {
 
 class _ShelfScreenState extends ConsumerState<ShelfScreen> {
   final _search = TextEditingController();
+  Timer? _searchTimer;
   String? _color;
   String? _dispo;
-  bool _tableView = false;
+  final List<Json> _cachedRows = [];
   late Future<List<Json>> _rows;
   List<String> _dispos = [];
 
@@ -836,6 +837,7 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
 
   @override
   void dispose() {
+    _searchTimer?.cancel();
     _search.dispose();
     super.dispose();
   }
@@ -853,6 +855,9 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
           },
         );
     final rows = asJsonList(response.data);
+    _cachedRows
+      ..clear()
+      ..addAll(rows);
     if (mounted && _dispos.isEmpty) {
       final codes =
           rows
@@ -969,17 +974,6 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
             spacing: 2,
             children: [
               IconButton(
-                tooltip: _tableView
-                    ? 'Chế độ thẻ tồn kho'
-                    : 'Chế độ bảng kê ERP',
-                onPressed: () => setState(() => _tableView = !_tableView),
-                icon: Icon(
-                  _tableView
-                      ? Icons.view_agenda_outlined
-                      : Icons.table_rows_outlined,
-                ),
-              ),
-              IconButton(
                 tooltip: 'Làm mới',
                 onPressed: _reload,
                 icon: const Icon(Icons.refresh),
@@ -995,18 +989,19 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
           runSpacing: 10,
           children: [
             SizedBox(
-              width: 280,
-              child: TextField(
+              width: 420,
+              child: MaxidiSmartSearchBar(
                 controller: _search,
+                items: _cachedRows,
+                onChanged: (_) {
+                  _searchTimer?.cancel();
+                  _searchTimer = Timer(
+                    const Duration(milliseconds: 300),
+                    _reload,
+                  );
+                },
                 onSubmitted: (_) => _reload(),
-                decoration: InputDecoration(
-                  hintText: 'Tìm PLU hoặc tên sản phẩm',
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: IconButton(
-                    onPressed: _reload,
-                    icon: const Icon(Icons.arrow_forward),
-                  ),
-                ),
+                onSelected: (_) => _reload(),
               ),
             ),
             DropdownButton<String?>(
@@ -1063,147 +1058,98 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
             if (rows.isEmpty) {
               return const Center(child: Text('Không có dữ liệu tồn kệ.'));
             }
-            if (_tableView) {
-              return SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  columns: const [
-                    DataColumn(label: Text('Mã PLU')),
-                    DataColumn(label: Text('Tên sản phẩm')),
-                    DataColumn(label: Text('Dispo')),
-                    DataColumn(label: Text('UoM')),
-                    DataColumn(label: Text('Qty/UoM'), numeric: true),
-                    DataColumn(label: Text('Tồn kệ'), numeric: true),
-                    DataColumn(label: Text('Min/Max'), numeric: true),
-                    DataColumn(label: Text('%')),
-                    DataColumn(label: Text('Đang về'), numeric: true),
-                  ],
-                  rows: [
-                    for (final row in rows)
-                      DataRow(
-                        cells: [
-                          DataCell(Text(textOf(row, 'plu'))),
-                          DataCell(
-                            Text(
-                              textOf(row, 'name', textOf(row, 'product_name')),
-                            ),
-                          ),
-                          DataCell(Text(textOf(row, 'dispo_code'))),
-                          DataCell(Text(textOf(row, 'uom'))),
-                          DataCell(
-                            Text(numberOf(row, 'qty_per_uom', 1).toString()),
-                          ),
-                          DataCell(
-                            Text(numberOf(row, 'current_qty').toString()),
-                          ),
-                          DataCell(
-                            Text(
-                              '${numberOf(row, 'min_qty')} / ${numberOf(row, 'max_qty')}',
-                            ),
-                          ),
-                          DataCell(
-                            SizedBox(
-                              width: 132,
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: ShelfStockBar(
-                                      currentQty: numberOf(row, 'current_qty'),
-                                      maxQty: numberOf(row, 'max_qty'),
-                                      minQty: numberOf(row, 'min_qty'),
-                                      inTransitQty: numberOf(
-                                        row,
-                                        'in_transit_qty',
-                                      ),
-                                      qtyPerUom: numberOf(
-                                        row,
-                                        'qty_per_uom',
-                                        1,
-                                      ),
-                                      uom: textOf(row, 'uom'),
-                                      status: textOf(row, 'status_color'),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    numberOf(row, 'max_qty') <= 0
-                                        ? '—'
-                                        : '${(numberOf(row, 'current_qty') / numberOf(row, 'max_qty') * 100).round()}%',
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          DataCell(
-                            Text(numberOf(row, 'in_transit_qty').toString()),
-                          ),
-                        ],
-                      ),
-                  ],
-                ),
-              );
-            }
-            return ListView.separated(
+            return SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-              itemCount: rows.length,
-              separatorBuilder: (context, index) => const SizedBox(height: 8),
-              itemBuilder: (context, index) {
-                final row = rows[index];
-                return Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      children: [
-                        CircleAvatar(
-                          backgroundColor: _statusTint(
-                            textOf(row, 'status_color'),
-                          ),
-                          child: Icon(
-                            Icons.inventory_2_outlined,
-                            color: _statusColor(textOf(row, 'status_color')),
+              scrollDirection: Axis.horizontal,
+              child: DataTable(
+                columns: const [
+                  DataColumn(label: Text('Mã PLU')),
+                  DataColumn(label: Text('Tên sản phẩm')),
+                  DataColumn(label: Text('Dispo')),
+                  DataColumn(label: Text('UoM')),
+                  DataColumn(label: Text('Qty/UoM'), numeric: true),
+                  DataColumn(label: Text('Tồn kệ'), numeric: true),
+                  DataColumn(label: Text('Min/Max'), numeric: true),
+                  DataColumn(label: Text('Giá bán'), numeric: true),
+                  DataColumn(label: Text('Trạng thái')),
+                  DataColumn(label: Text('%')),
+                  DataColumn(label: Text('Đang về'), numeric: true),
+                  DataColumn(label: Text('Cấu hình')),
+                ],
+                rows: [
+                  for (final row in rows)
+                    DataRow(
+                      cells: [
+                        DataCell(Text(textOf(row, 'plu'))),
+                        DataCell(
+                          Text(
+                            textOf(row, 'name', textOf(row, 'product_name')),
                           ),
                         ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '${textOf(row, 'plu')} · ${textOf(row, 'name', textOf(row, 'product_name'))}',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
+                        DataCell(Text(textOf(row, 'dispo_code'))),
+                        DataCell(Text(textOf(row, 'uom'))),
+                        DataCell(
+                          Text(numberOf(row, 'qty_per_uom', 1).toString()),
+                        ),
+                        DataCell(Text(numberOf(row, 'current_qty').toString())),
+                        DataCell(
+                          Text(
+                            '${numberOf(row, 'min_qty')} / ${numberOf(row, 'max_qty')}',
+                          ),
+                        ),
+                        DataCell(Text(money(numberOf(row, 'selling_price')))),
+                        DataCell(
+                          Chip(
+                            label: Text(textOf(row, 'status_color')),
+                            visualDensity: VisualDensity.compact,
+                            backgroundColor: _statusTint(
+                              textOf(row, 'status_color'),
+                            ),
+                          ),
+                        ),
+                        DataCell(
+                          SizedBox(
+                            width: 132,
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: ShelfStockBar(
+                                    currentQty: numberOf(row, 'current_qty'),
+                                    maxQty: numberOf(row, 'max_qty'),
+                                    minQty: numberOf(row, 'min_qty'),
+                                    inTransitQty: numberOf(
+                                      row,
+                                      'in_transit_qty',
+                                    ),
+                                    qtyPerUom: numberOf(row, 'qty_per_uom', 1),
+                                    uom: textOf(row, 'uom'),
+                                    status: textOf(row, 'status_color'),
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 6),
-                              ShelfStockBar(
-                                currentQty: numberOf(row, 'current_qty'),
-                                maxQty: numberOf(row, 'max_qty'),
-                                minQty: numberOf(row, 'min_qty'),
-                                inTransitQty: numberOf(row, 'in_transit_qty'),
-                                qtyPerUom: numberOf(row, 'qty_per_uom', 1),
-                                uom: textOf(row, 'uom'),
-                                status: textOf(row, 'status_color'),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                'Thực tế ${numberOf(row, 'current_qty')} / ${numberOf(row, 'max_qty')} ${textOf(row, 'retail_unit', textOf(row, 'uom'))}  ·  '
-                                '${textOf(row, 'dispo_code')}  ·  Đang về ${numberOf(row, 'in_transit_qty')}',
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ],
+                                const SizedBox(width: 8),
+                                Text(
+                                  numberOf(row, 'max_qty') <= 0
+                                      ? '—'
+                                      : '${(numberOf(row, 'current_qty') / numberOf(row, 'max_qty') * 100).round()}%',
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                        IconButton(
-                          tooltip: 'Sửa Min/Max',
-                          onPressed: () => _edit(row),
-                          icon: const Icon(Icons.tune),
+                        DataCell(
+                          Text(numberOf(row, 'in_transit_qty').toString()),
+                        ),
+                        DataCell(
+                          IconButton(
+                            tooltip: 'Sửa Min/Max',
+                            onPressed: () => _edit(row),
+                            icon: const Icon(Icons.tune),
+                          ),
                         ),
                       ],
                     ),
-                  ),
-                );
-              },
+                ],
+              ),
             );
           },
         ),
@@ -2127,7 +2073,7 @@ class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
                     subtitle: Text(
                       'Đếm: ${numberOf(row, 'counted_qty')} · Tin cậy: ${numberOf(row, 'confidence')} · ${textOf(row, 'method')}',
                     ),
-                    trailing: Text(textOf(row, 'created_at')),
+                    trailing: Text(formatDateTimeVn(textOf(row, 'created_at'))),
                   ),
                 ),
             ],
@@ -2268,9 +2214,7 @@ class _CreateWarehouseOrderDialogState
       }
     }
     final date = DateTime.now().add(Duration(days: days));
-    return '${date.year.toString().padLeft(4, '0')}-'
-        '${date.month.toString().padLeft(2, '0')}-'
-        '${date.day.toString().padLeft(2, '0')}';
+    return formatDateVn(date.toIso8601String());
   }
 
   Future<void> _submit() async {
@@ -2379,17 +2323,17 @@ class _CreateWarehouseOrderDialogState
                       );
                     }
                     final allProducts = snapshot.data!;
-                    final search = _search.text.trim().toLowerCase();
+                    final search = normalizeVietnamese(_search.text.trim());
                     final products = allProducts.where((product) {
                       if (search.isEmpty) return true;
-                      return textOf(
-                            product,
-                            'plu',
-                          ).toLowerCase().contains(search) ||
-                          textOf(
-                            product,
-                            'name',
-                          ).toLowerCase().contains(search);
+                      final searchable = normalizeVietnamese(
+                        [
+                          product['plu'],
+                          product['name'],
+                          product['barcode'],
+                        ].whereType<Object>().join(' '),
+                      );
+                      return searchable.contains(search);
                     }).toList();
                     return Expanded(
                       child: Column(
@@ -2440,7 +2384,7 @@ class _CreateWarehouseOrderDialogState
                                         ),
                                         subtitle: Text(
                                           'Dispo ${textOf(product, 'dispo_code')} · '
-                                          '${numberOf(product, 'qty_per_uom')} sản phẩm/${textOf(product, 'uom', 'thùng')}',
+                                          '${qtyPerUom(product)} sản phẩm/${textOf(product, 'uom', 'thùng')}',
                                         ),
                                         trailing: quantity == null
                                             ? null
@@ -2514,6 +2458,7 @@ class _ForecastTab extends ConsumerStatefulWidget {
 
 class _ForecastTabState extends ConsumerState<_ForecastTab> {
   late Future<List<Json>> _forecasts;
+  final _search = TextEditingController();
   final Set<String> _selected = {};
   bool _sending = false;
 
@@ -2532,6 +2477,12 @@ class _ForecastTabState extends ConsumerState<_ForecastTab> {
   }
 
   void _reload() => setState(() => _forecasts = _load());
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   Future<void> _placeOrder(List<Json> rows) async {
     final items = rows
@@ -2586,67 +2537,180 @@ class _ForecastTabState extends ConsumerState<_ForecastTab> {
       final reorder = rows
           .where((row) => numberOf(row, 'suggested_uom_qty') > 0)
           .toList();
+      final query = normalizeVietnamese(_search.text.trim());
+      final visible = reorder.where((row) {
+        if (query.isEmpty) return true;
+        return normalizeVietnamese(
+          [
+            row['plu'],
+            row['product_name'],
+            row['name'],
+            row['barcode'],
+            row['dispo_code'],
+          ].whereType<Object>().join(' '),
+        ).contains(query);
+      }).toList();
       return Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
-            child: Row(
+            child: Column(
               children: [
-                Expanded(
-                  child: Text(
-                    '${reorder.length} mã được đề xuất · thời gian giao theo cấu hình nhóm Dispo',
-                  ),
+                MaxidiSmartSearchBar(
+                  controller: _search,
+                  items: reorder,
+                  onChanged: (_) => setState(() {}),
+                  onSelected: (row) =>
+                      setState(() => _selected.add(textOf(row, 'product_id'))),
                 ),
-                FilledButton.icon(
-                  onPressed: _sending || reorder.isEmpty
-                      ? null
-                      : () => _placeOrder(reorder),
-                  icon: const Icon(Icons.send_outlined),
-                  label: Text(
-                    _sending
-                        ? 'Đang gửi…'
-                        : 'Đặt ${_selected.length} mã về kho',
-                  ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${visible.length}/${reorder.length} mã đề xuất · thời gian giao theo Dispo',
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => setState(() {
+                        final visibleIds = visible
+                            .map((row) => textOf(row, 'product_id'))
+                            .toSet();
+                        final allSelected =
+                            visibleIds.isNotEmpty &&
+                            visibleIds.every(_selected.contains);
+                        if (allSelected) {
+                          _selected.removeAll(visibleIds);
+                        } else {
+                          _selected.addAll(visibleIds);
+                        }
+                      }),
+                      icon: const Icon(Icons.select_all),
+                      label: const Text('Chọn kết quả'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      onPressed: _sending || reorder.isEmpty
+                          ? null
+                          : () => _placeOrder(reorder),
+                      icon: const Icon(Icons.send_outlined),
+                      label: Text(
+                        _sending
+                            ? 'Đang gửi…'
+                            : 'Đặt ${_selected.length} mã về kho',
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
           Expanded(
-            child: reorder.isEmpty
+            child: visible.isEmpty
                 ? const Center(child: Text('Hiện chưa có mã nào cần bổ sung.'))
-                : ListView.builder(
+                : SingleChildScrollView(
                     padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-                    itemCount: reorder.length,
-                    itemBuilder: (context, index) {
-                      final row = reorder[index];
-                      final id = textOf(row, 'product_id');
-                      return Card(
-                        child: CheckboxListTile(
-                          value: _selected.contains(id),
-                          onChanged: (value) => setState(() {
-                            if (value == true) {
-                              _selected.add(id);
-                            } else {
-                              _selected.remove(id);
-                            }
-                          }),
-                          title: Text(
-                            '${textOf(row, 'plu')} · ${textOf(row, 'product_name', textOf(row, 'name'))}',
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            'Tồn ${numberOf(row, 'current_qty')} · Dự kiến khi giao ${numberOf(row, 'projected_qty_at_delivery')} · Mỗi thùng ${numberOf(row, 'qty_per_uom')} · Lead ${numberOf(row, 'lead_time_days').toInt()} ngày',
-                          ),
-                          secondary: Chip(
-                            label: Text(
-                              '${numberOf(row, 'suggested_uom_qty').toInt()} ${textOf(row, 'uom', 'thùng')}',
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        headingRowHeight: 40,
+                        dataRowMinHeight: 38,
+                        dataRowMaxHeight: 44,
+                        columns: const [
+                          DataColumn(label: Text('Chọn')),
+                          DataColumn(label: Text('PLU')),
+                          DataColumn(label: Text('Sản phẩm')),
+                          DataColumn(label: Text('Dispo')),
+                          DataColumn(label: Text('Tồn'), numeric: true),
+                          DataColumn(label: Text('Max'), numeric: true),
+                          DataColumn(label: Text('Đang về'), numeric: true),
+                          DataColumn(label: Text('Quy cách')),
+                          DataColumn(label: Text('Đề xuất'), numeric: true),
+                          DataColumn(label: Text('Giao dự kiến')),
+                        ],
+                        rows: [
+                          for (final row in visible)
+                            DataRow(
+                              selected: _selected.contains(
+                                textOf(row, 'product_id'),
+                              ),
+                              onSelectChanged: (value) => setState(() {
+                                final id = textOf(row, 'product_id');
+                                if (value == true) {
+                                  _selected.add(id);
+                                } else {
+                                  _selected.remove(id);
+                                }
+                              }),
+                              cells: [
+                                DataCell(
+                                  Checkbox(
+                                    value: _selected.contains(
+                                      textOf(row, 'product_id'),
+                                    ),
+                                    onChanged: (value) => setState(() {
+                                      final id = textOf(row, 'product_id');
+                                      if (value == true) {
+                                        _selected.add(id);
+                                      } else {
+                                        _selected.remove(id);
+                                      }
+                                    }),
+                                  ),
+                                ),
+                                DataCell(Text(textOf(row, 'plu'))),
+                                DataCell(
+                                  Text(
+                                    textOf(
+                                      row,
+                                      'product_name',
+                                      textOf(row, 'name'),
+                                    ),
+                                  ),
+                                ),
+                                DataCell(Text(textOf(row, 'dispo_code'))),
+                                DataCell(
+                                  Text(numberOf(row, 'current_qty').toString()),
+                                ),
+                                DataCell(
+                                  Text(numberOf(row, 'max_qty').toString()),
+                                ),
+                                DataCell(
+                                  Text(
+                                    numberOf(row, 'in_transit_qty').toString(),
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(
+                                    '${qtyPerUom(row)} ${textOf(row, 'uom', 'thùng')}',
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(
+                                    '${numberOf(row, 'suggested_uom_qty').ceil()} ${textOf(row, 'uom', 'thùng')}',
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(
+                                    formatDateVn(
+                                      DateTime.now()
+                                          .add(
+                                            Duration(
+                                              days: numberOf(
+                                                row,
+                                                'lead_time_days',
+                                              ).toInt(),
+                                            ),
+                                          )
+                                          .toIso8601String(),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            backgroundColor: const Color(0xfffff1df),
-                            side: BorderSide.none,
-                          ),
-                        ),
-                      );
-                    },
+                        ],
+                      ),
+                    ),
                   ),
           ),
         ],
@@ -2726,7 +2790,7 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
                   '${textOf(row, 'po_code')} · ${textOf(row, 'status')}',
                 ),
                 subtitle: Text(
-                  'Giao dự kiến: ${textOf(row, 'expected_delivery_date')} · ${numberOf(row, 'item_count').toInt()} dòng hàng',
+                  'Giao dự kiến: ${formatDateVn(textOf(row, 'expected_delivery_date'))} · ${numberOf(row, 'item_count').toInt()} dòng hàng',
                 ),
                 trailing: FilledButton.tonal(
                   onPressed:
