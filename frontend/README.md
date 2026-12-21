@@ -29,14 +29,18 @@ Tài khoản demo backend: `admin` hoặc `ms001`, mật khẩu `123456`.
   PLU và trọng lượng của backend.
 - Admin dùng `/api/admin/*` cho doanh thu, cửa hàng, tài khoản MS, sản phẩm,
   Dispo và báo cáo thiếu.
+- MS dùng màn `/shelf-audit` để gửi ảnh multipart đến dịch vụ YOLO được cấu hình
+  bằng `CV_SERVICE_URL` ở backend. API trả ảnh đã đánh dấu, phát hiện theo PLU,
+  dự báo nhập hàng và các mặt hàng tồn thấp; đơn tạo từ gợi ý vẫn ở trạng thái
+  `PENDING` để Admin duyệt. Admin có thể xem trước và chọn cửa hàng, nhưng không
+  thể tạo đơn.
 - Camera barcode hoạt động trên Web/Android/iOS. Windows/Linux không có camera
   scanner từ plugin hiện tại; chọn ảnh kiểm kê được bật trên Web, Android, iOS
   và macOS.
 
-Backend hiện ghi nhận số lượng do nhân viên xác nhận trong shelf-audit; route
-không thực hiện suy luận AI trên ảnh. Backend cũng chưa có route chuyển trạng thái
-đơn hàng kho sang `IN_TRANSIT` hoặc upload ảnh nhận hàng dạng file; màn hình Admin
-chỉ hiển thị trạng thái đơn, còn phiếu nhận chỉ gửi URL ảnh nếu cửa hàng đã có URL.
+`/audit` tiếp tục ghi nhận số lượng do nhân viên xác nhận; `/shelf-audit` là luồng
+phân tích ảnh AI riêng. Backend cũng chưa có route upload ảnh nhận hàng dạng file;
+phiếu nhận chỉ gửi URL ảnh nếu cửa hàng đã có URL.
 
 ## Getting Started
 

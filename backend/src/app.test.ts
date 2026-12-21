@@ -1,5 +1,5 @@
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import bcrypt from "bcryptjs";
 import type { Database } from "./db";
 import { createApp } from "./app";
@@ -100,6 +100,11 @@ describe("authentication and role boundaries", () => {
     app = createApp(database);
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
   it("allows ADMIN users to access admin endpoints", async () => {
     const login = await request(app).post("/api/auth/login").send({
       username: "admin",
@@ -188,5 +193,174 @@ describe("authentication and role boundaries", () => {
         text.includes("WITH source AS"),
       ),
     ).toHaveLength(1);
+  });
+
+  it("analyzes a shelf image and calculates a Dispo 19 replenishment suggestion", async () => {
+    vi.stubEnv("CV_SERVICE_URL", "https://vision.example/");
+    const fetchMock = vi.fn(async (_url: string | URL | Request, options?: RequestInit) => {
+      const body = options?.body as FormData;
+      expect(body.get("conf")).toBe("0.25");
+      expect(body.get("file")).toBeInstanceOf(Blob);
+      return new Response(JSON.stringify({
+        annotated_image_base64: "aW1hZ2U=",
+        detected_by_plu: {
+          "0123": { unit_count: 2, carton_count: 1, confidence: 0.85 },
+        },
+        empty_carton: { count: 1, estimated_missing_units: 0 },
+        total_detections: 3,
+        model_classes_count: 2,
+      }), { headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    databaseQuery.mockImplementation(async (text: string, values?: unknown[]) => {
+      if (text.includes("product.plu = ANY")) {
+        expect(values?.[0]).toBe(ms.store_id);
+        return {
+          rows: [{
+            id: forecastProductId,
+            plu: "0123",
+            name: "Product 123",
+            dispo_code: "19",
+            qty_per_uom: "12",
+            current_qty: "3",
+            min_qty: "6",
+            max_qty: "24",
+            in_transit_qty: "5",
+            avg_daily_sales: "1",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("FROM users") && text.includes("password_hash")) {
+        return { rows: [{ ...ms, password_hash: adminHash }], rowCount: 1 };
+      }
+      if (text.includes("FROM user_sessions AS session") && text.includes("SELECT 1")) {
+        return { rows: [{ "?column?": 1 }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const login = await request(app).post("/api/auth/login").send({
+      username: "ms001",
+      password: "correct-password",
+    });
+    const response = await request(app)
+      .post("/api/ms/shelf-audit/analyze")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .field("conf", "0.25")
+      .attach("image", Buffer.from("image-data"), {
+        filename: "shelf.jpg",
+        contentType: "image/jpeg",
+      });
+
+    expect(response.status).toBe(200);
+    expect(response.body.annotated_image_base64).toBe("aW1hZ2U=");
+    expect(response.body.order_suggestions[0]).toMatchObject({
+      product_id: forecastProductId,
+      plu: "0123",
+      detected_qty: 14,
+      in_transit_qty: 5,
+      lead_time_days: 4,
+      suggested_uom: 1,
+      source: "AI_DETECTED",
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://vision.example/analyze",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("returns a Vietnamese 503 when the vision service is not configured", async () => {
+    vi.stubEnv("CV_SERVICE_URL", "");
+    const login = await request(app).post("/api/auth/login").send({
+      username: "ms001",
+      password: "correct-password",
+    });
+    const response = await request(app)
+      .post("/api/ms/shelf-audit/analyze")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .attach("image", Buffer.from("image-data"), {
+        filename: "shelf.jpg",
+        contentType: "image/jpeg",
+      });
+
+    expect(response.status).toBe(503);
+    expect(response.body.error).toContain("chưa được cấu hình");
+  });
+
+  it("adds low-stock database suggestions when detections are sparse or uncertain", async () => {
+    vi.stubEnv("CV_SERVICE_URL", "https://vision.example");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      detected_by_plu: {
+        "0123": { unit_count: 1, carton_count: 0, confidence: 0.4 },
+      },
+      empty_carton: { estimated_missing_units: 0 },
+      total_detections: 1,
+    }), { headers: { "content-type": "application/json" } })));
+    databaseQuery.mockImplementation(async (text: string, values?: unknown[]) => {
+      if (text.includes("product.plu = ANY")) {
+        expect(values?.[0]).toBe(ms.store_id);
+        return {
+          rows: [{
+            id: forecastProductId,
+            plu: "0123",
+            name: "Detected product",
+            dispo_code: "19",
+            qty_per_uom: "12",
+            current_qty: "3",
+            min_qty: "6",
+            max_qty: "24",
+            in_transit_qty: "0",
+            avg_daily_sales: "0",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("status.current_qty < status.min_qty")) {
+        return {
+          rows: [{
+            id: "c4702b8a-44ac-4f07-9a6e-ec453af8f643",
+            plu: "5678",
+            name: "Low stock product",
+            dispo_code: "19",
+            qty_per_uom: "12",
+            current_qty: "2",
+            min_qty: "6",
+            max_qty: "24",
+            in_transit_qty: "0",
+            avg_daily_sales: "1",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("FROM users") && text.includes("password_hash")) {
+        return { rows: [{ ...ms, password_hash: adminHash }], rowCount: 1 };
+      }
+      if (text.includes("FROM user_sessions AS session") && text.includes("SELECT 1")) {
+        return { rows: [{ "?column?": 1 }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const login = await request(app).post("/api/auth/login").send({
+      username: "ms001",
+      password: "correct-password",
+    });
+    const response = await request(app)
+      .post("/api/ms/shelf-audit/analyze")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .attach("image", Buffer.from("image-data"), {
+        filename: "shelf.jpg",
+        contentType: "image/jpeg",
+      });
+
+    expect(response.status).toBe(200);
+    expect(response.body.low_confidence_warning).toBe(true);
+    expect(response.body.order_suggestions[1]).toMatchObject({
+      plu: "5678",
+      detected_qty: 0,
+      stock_qty: 2,
+      lead_time_days: 4,
+      suggested_uom: 3,
+      source: "LOW_STOCK_DB",
+    });
   });
 });

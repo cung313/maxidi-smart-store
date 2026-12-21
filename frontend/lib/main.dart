@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import 'core/auth_controller.dart';
 import 'screens/admin_screens.dart';
+import 'screens/ai_shelf_audit_screen.dart';
 import 'screens/auth_screens.dart';
 import 'screens/ms_screens.dart';
 import 'screens/portal.dart';
@@ -28,7 +29,9 @@ final routerProvider = Provider<GoRouter>((ref) {
       final home = auth.role == 'ADMIN' ? '/admin/revenue' : '/dashboard';
       if (isPublic || path == '/') return home;
       final isAdminPath = path.startsWith('/admin/');
-      if (auth.role == 'ADMIN' && !isAdminPath) return home;
+      if (auth.role == 'ADMIN' && !isAdminPath && path != '/shelf-audit') {
+        return home;
+      }
       if (auth.role == 'MS' && isAdminPath) return home;
       return null;
     },
@@ -61,6 +64,10 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/audit',
             builder: (context, state) => const ShelfAuditScreen(),
+          ),
+          GoRoute(
+            path: '/shelf-audit',
+            builder: (context, state) => const AiShelfAuditScreen(),
           ),
           GoRoute(
             path: '/admin/revenue',

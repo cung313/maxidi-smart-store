@@ -32,6 +32,7 @@ String apiError(Object error) {
       if (nested is Map && nested['message'] is String) {
         return nested['message'] as String;
       }
+      if (data['error'] is String) return data['error'] as String;
       if (data['message'] is String) return data['message'] as String;
     }
     return error.message ?? 'Không thể kết nối đến máy chủ.';

@@ -16,6 +16,7 @@ class PortalShell extends ConsumerWidget {
     _NavItem('Tồn kệ ERP', '/shelf', Icons.inventory_2_outlined),
     _NavItem('Dự báo & đơn kho', '/inbound', Icons.local_shipping_outlined),
     _NavItem('Kiểm kê AI', '/audit', Icons.photo_camera_outlined),
+    _NavItem('Quét kệ AI & Gợi ý nhập', '/shelf-audit', Icons.auto_awesome_outlined),
   ];
 
   static const _adminItems = <_NavItem>[
@@ -27,6 +28,7 @@ class PortalShell extends ConsumerWidget {
     _NavItem('Cửa hàng & TK', '/admin/accounts', Icons.storefront_outlined),
     _NavItem('Sản phẩm & Dispo', '/admin/catalog', Icons.category_outlined),
     _NavItem('Đơn & thiếu hàng', '/admin/orders', Icons.assignment_outlined),
+    _NavItem('Quét kệ AI & Gợi ý nhập', '/shelf-audit', Icons.auto_awesome_outlined),
   ];
 
   @override

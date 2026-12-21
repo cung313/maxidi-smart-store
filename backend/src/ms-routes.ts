@@ -5,6 +5,7 @@ import type { Database } from "./db";
 import { inTransaction } from "./db";
 import { requireMS } from "./auth";
 import { HttpError } from "./errors";
+import { createAiShelfAuditRouter } from "./ai-shelf-audit";
 import { calculateForecast, calculateWeightedEan, createSale, receiveWarehouseOrder } from "./services";
 import { dateSchema, parse, uuidSchema } from "./validation";
 
@@ -77,6 +78,7 @@ function parseDateFilters(request: { query: Record<string, unknown> }) {
 
 export function createMSRouter(database: Database) {
   const router = Router();
+  router.use(createAiShelfAuditRouter(database));
   router.use(requireMS);
 
   router.get("/products/lookup", async (request, response) => {
