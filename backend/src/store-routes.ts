@@ -106,7 +106,7 @@ export function createStoreRouter(database: Database) {
        LEFT JOIN LATERAL (
          SELECT days.register_date,
                 COALESCE(reg.sales, 0) + CASE WHEN reg.imported THEN 0 ELSE COALESCE(legacy.sales, 0) END
-                  - COALESCE(issues.amount, reg.write_off, 0) AS amount
+                  - COALESCE(issues.amount, reg.write_off, 0) - COALESCE(refunds.amount, 0) AS amount
          FROM (
            SELECT register_date FROM store_cash_registers WHERE store_id = store.id
            UNION
@@ -114,6 +114,9 @@ export function createStoreRouter(database: Database) {
            FROM sales_orders WHERE store_id = store.id
            UNION
            SELECT issue_date FROM goods_issues WHERE store_id = store.id AND status = 'POSTED'
+           UNION
+           SELECT (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
+           FROM pos_refund_events WHERE store_id = store.id
          ) AS days
          LEFT JOIN LATERAL (
            SELECT SUM(total_sales + COALESCE(voucher_total, 0)) AS sales,
@@ -135,6 +138,11 @@ export function createStoreRouter(database: Database) {
            SELECT SUM(total_amount) AS amount FROM goods_issues
            WHERE store_id = store.id AND issue_date = days.register_date AND status = 'POSTED'
          ) AS issues ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT SUM(amount) AS amount FROM pos_refund_events
+           WHERE store_id = store.id
+             AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = days.register_date
+         ) AS refunds ON TRUE
          ORDER BY days.register_date DESC LIMIT 1
        ) AS latest_sales ON TRUE
        LEFT JOIN LATERAL (

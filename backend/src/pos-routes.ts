@@ -376,16 +376,16 @@ export function createPosRouter(database: Database) {
       const txResult = await client.query<{
         id: string; store_id: string; payment_method: "CASH" | "VIETQR";
         payment_status: string; created_at: Date; paid_at: Date | null; pos_terminal: string; total_amount: string;
-        rounding_diff: string; refund_rounding_version: number;
+        rounding_diff: string; refund_rounding_version: number; same_day: boolean;
       }>(
         `SELECT id, store_id, payment_method, payment_status, created_at, paid_at, pos_terminal, total_amount,
-                rounding_diff, refund_rounding_version
+                rounding_diff, refund_rounding_version,
+                (COALESCE(paid_at, created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = ${localDateSql()} AS same_day
          FROM pos_transactions WHERE id = $1 AND store_id = $2 FOR UPDATE`,
         [transactionId, request.principal!.storeId],
       );
       const tx = txResult.rows[0];
       if (!tx) throw new HttpError(404, "POS transaction not found", "NOT_FOUND");
-      await lockOpenStoreDay(client, tx.store_id, tx.paid_at ?? tx.created_at);
       if (tx.payment_status !== "PAID") {
         throw new HttpError(409, "Only paid transactions can be refunded", "INVALID_PAYMENT_STATE");
       }
@@ -410,6 +410,7 @@ export function createPosRouter(database: Database) {
       let totalRefund = 0;
       let totalRefundDiscount = 0;
       let totalRefundQty = 0;
+      const eventItems: Array<{ itemId: string; productId: string; qty: number; amount: number; discount: number }> = [];
       for (const requested of body.items) {
         const line = byId.get(requested.item_id);
         if (!line || !line.product_id) throw new HttpError(400, "Refund item is not part of this receipt", "INVALID_REFUND");
@@ -434,6 +435,7 @@ export function createPosRouter(database: Database) {
         totalRefund += refundAmount;
         totalRefundDiscount += refundDiscount;
         totalRefundQty += requested.qty;
+        eventItems.push({ itemId: line.id, productId: line.product_id, qty: requested.qty, amount: refundAmount, discount: refundDiscount });
         await client.query(
           `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
            VALUES ($1, $2, 0) ON CONFLICT (store_id, product_id) DO NOTHING`,
@@ -481,25 +483,41 @@ export function createPosRouter(database: Database) {
          WHERE id = $1`,
         [tx.id, fullyRefunded ? "REFUNDED" : "PAID"],
       );
-      const registerDate = tx.paid_at ?? tx.created_at;
-      await client.query(
-        `UPDATE store_cash_registers
-         SET total_sales = GREATEST(COALESCE(total_sales, 0) - $3, 0),
-             net_cash_receipt = CASE WHEN $4 = 'CASH'
-               THEN GREATEST(COALESCE(net_cash_receipt, 0) - $3, 0) ELSE net_cash_receipt END,
-             qr_pay_total = CASE WHEN $4 = 'VIETQR'
-               THEN GREATEST(COALESCE(qr_pay_total, 0) - $3, 0) ELSE qr_pay_total END,
-             discount_total = GREATEST(COALESCE(discount_total, 0) - $5, 0),
-             items_sold_count = GREATEST(items_sold_count - $6, 0),
-             updated_at = NOW()
-         WHERE store_id = $1 AND register_date = ($2 AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
-           AND pos_terminal = $7
-         `,
-        [
-          tx.store_id, registerDate, totalRefund, tx.payment_method,
-          totalRefundDiscount, totalRefundQty, tx.pos_terminal,
-        ],
-      );
+      if (tx.same_day) {
+        const registerDate = tx.paid_at ?? tx.created_at;
+        await client.query(
+          `UPDATE store_cash_registers
+           SET total_sales = GREATEST(COALESCE(total_sales, 0) - $3, 0),
+               net_cash_receipt = CASE WHEN $4 = 'CASH'
+                 THEN GREATEST(COALESCE(net_cash_receipt, 0) - $3, 0) ELSE net_cash_receipt END,
+               qr_pay_total = CASE WHEN $4 = 'VIETQR'
+                 THEN GREATEST(COALESCE(qr_pay_total, 0) - $3, 0) ELSE qr_pay_total END,
+               discount_total = GREATEST(COALESCE(discount_total, 0) - $5, 0),
+               items_sold_count = GREATEST(items_sold_count - $6, 0),
+               updated_at = NOW()
+           WHERE store_id = $1 AND register_date = ($2 AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
+             AND pos_terminal = $7
+           `,
+          [
+            tx.store_id, registerDate, totalRefund, tx.payment_method,
+            totalRefundDiscount, totalRefundQty, tx.pos_terminal,
+          ],
+        );
+      } else {
+        const event = await client.query<{ id: string }>(
+          `INSERT INTO pos_refund_events
+             (transaction_id, store_id, payment_method, amount, discount_amount, qty, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+          [tx.id, tx.store_id, tx.payment_method, totalRefund, totalRefundDiscount, totalRefundQty, request.principal!.id],
+        );
+        for (const item of eventItems) {
+          await client.query(
+            `INSERT INTO pos_refund_event_items (refund_id, item_id, product_id, qty, base_amount, discount_amount)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [event.rows[0]!.id, item.itemId, item.productId, item.qty, item.amount, item.discount],
+          );
+        }
+      }
       return { id: tx.id, payment_status: fullyRefunded ? "REFUNDED" : "PAID", refunded_amount: totalRefund };
     });
     response.json(result);
@@ -507,17 +525,24 @@ export function createPosRouter(database: Database) {
 
   router.get("/summary/today", async (request, response) => {
     const result = await database.query(
-      `SELECT COALESCE(SUM(total_sales), 0)::NUMERIC(14,2) AS total_sales,
-              COALESCE(SUM(customer_count), 0)::INT AS bill_count,
-              COALESCE(SUM(net_cash_receipt), 0)::NUMERIC(14,2) AS cash_total,
-              COALESCE(SUM(qr_pay_total), 0)::NUMERIC(14,2) AS qr_total,
-              COALESCE(SUM(discount_total), 0)::NUMERIC(14,2) AS discount_total,
-              COALESCE(SUM(items_sold_count), 0)::NUMERIC(14,3) AS items_sold_count,
-              CASE WHEN COALESCE(SUM(customer_count), 0) = 0 THEN 0
-                   ELSE COALESCE(SUM(total_sales), 0) / SUM(customer_count) END AS average_basket,
-              CASE WHEN BOOL_OR(status = 'Open') THEN 'Open' ELSE 'Closed' END AS status
-       FROM store_cash_registers
-       WHERE store_id = $1 AND register_date = ${localDateSql()}`,
+      `SELECT (COALESCE(SUM(reg.total_sales), 0) - COALESCE(MAX(refunds.total), 0))::NUMERIC(14,2) AS total_sales,
+              COALESCE(SUM(reg.customer_count), 0)::INT AS bill_count,
+              (COALESCE(SUM(reg.net_cash_receipt), 0) - COALESCE(MAX(refunds.cash_total), 0))::NUMERIC(14,2) AS cash_total,
+              (COALESCE(SUM(reg.qr_pay_total), 0) - COALESCE(MAX(refunds.qr_total), 0))::NUMERIC(14,2) AS qr_total,
+              (COALESCE(SUM(reg.discount_total), 0) - COALESCE(MAX(refunds.discount_total), 0))::NUMERIC(14,2) AS discount_total,
+              (COALESCE(SUM(reg.items_sold_count), 0) - COALESCE(MAX(refunds.qty), 0))::NUMERIC(14,3) AS items_sold_count,
+              CASE WHEN COALESCE(SUM(reg.customer_count), 0) = 0 THEN 0
+                   ELSE (COALESCE(SUM(reg.total_sales), 0) - COALESCE(MAX(refunds.total), 0)) / SUM(reg.customer_count) END AS average_basket,
+              CASE WHEN BOOL_OR(reg.status = 'Open') THEN 'Open' ELSE 'Closed' END AS status
+       FROM (SELECT $1::UUID AS store_id) AS target
+       LEFT JOIN store_cash_registers AS reg ON reg.store_id = target.store_id AND reg.register_date = ${localDateSql()}
+       LEFT JOIN LATERAL (
+         SELECT SUM(amount) AS total, SUM(discount_amount) AS discount_total, SUM(qty) AS qty,
+                SUM(amount) FILTER (WHERE payment_method = 'CASH') AS cash_total,
+                SUM(amount) FILTER (WHERE payment_method = 'VIETQR') AS qr_total
+         FROM pos_refund_events WHERE store_id = target.store_id
+           AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = ${localDateSql()}
+       ) AS refunds ON TRUE`,
       [request.principal!.storeId],
     );
     response.json(result.rows[0] ?? {
@@ -545,11 +570,13 @@ export function createPosRouter(database: Database) {
       ending_drawer_counted: string | null; closed_at: Date | null;
     }>(
       `SELECT COALESCE(SUM(reg.starting_drawer), 0)::TEXT AS starting_drawer,
-              (COALESCE(SUM(reg.net_cash_receipt), 0) + COALESCE(MAX(legacy.cash_total), 0))::TEXT AS cash_sales_net,
-              (COALESCE(SUM(reg.qr_pay_total), 0) + COALESCE(MAX(legacy.qr_total), 0))::TEXT AS vietqr_sales_net,
-              COALESCE(SUM(reg.discount_total), 0)::TEXT AS discount_total,
+              (COALESCE(SUM(reg.net_cash_receipt), 0) + COALESCE(MAX(legacy.cash_total), 0) - COALESCE(MAX(refunds.cash_total), 0))::TEXT AS cash_sales_net,
+              (COALESCE(SUM(reg.qr_pay_total), 0) + COALESCE(MAX(legacy.qr_total), 0) - COALESCE(MAX(refunds.qr_total), 0))::TEXT AS vietqr_sales_net,
+              COALESCE(MAX(refunds.cash_total), 0)::TEXT AS cash_refunds_previous_days,
+              COALESCE(MAX(refunds.qr_total), 0)::TEXT AS qr_refunds_previous_days,
+              (COALESCE(SUM(reg.discount_total), 0) - COALESCE(MAX(refunds.discount_total), 0))::TEXT AS discount_total,
               COALESCE(SUM(reg.voucher_total), 0)::TEXT AS voucher_total,
-              (COALESCE(SUM(reg.total_sales), 0) + COALESCE(MAX(legacy.total_sales), 0))::TEXT AS total_sales,
+              (COALESCE(SUM(reg.total_sales), 0) + COALESCE(MAX(legacy.total_sales), 0) - COALESCE(MAX(refunds.total), 0))::TEXT AS total_sales,
               COALESCE((SELECT SUM(issue.total_amount) FROM goods_issues AS issue
                         WHERE issue.store_id = $1 AND issue.issue_date = ${localDateSql()}
                           AND issue.status = 'POSTED'), SUM(reg.write_off_total), 0)::TEXT AS write_off_total,
@@ -569,6 +596,14 @@ export function createPosRouter(database: Database) {
          WHERE store_id = target.store_id
            AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = ${localDateSql()}
        ) AS legacy ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT SUM(amount) AS total, SUM(discount_amount) AS discount_total,
+                SUM(amount) FILTER (WHERE payment_method = 'CASH') AS cash_total,
+                SUM(amount) FILTER (WHERE payment_method = 'VIETQR') AS qr_total
+         FROM pos_refund_events
+         WHERE store_id = target.store_id
+           AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = ${localDateSql()}
+       ) AS refunds ON TRUE
        GROUP BY closure.ending_drawer_counted, closure.closed_at`,
       [storeId],
     );

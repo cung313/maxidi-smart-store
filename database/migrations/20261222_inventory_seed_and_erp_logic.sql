@@ -28,6 +28,32 @@ CREATE TABLE IF NOT EXISTS store_day_closures (
     PRIMARY KEY (store_id, register_date)
 );
 
+CREATE TABLE IF NOT EXISTS pos_refund_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    transaction_id UUID NOT NULL REFERENCES pos_transactions(id) ON DELETE RESTRICT,
+    store_id UUID NOT NULL REFERENCES stores(id) ON DELETE RESTRICT,
+    payment_method VARCHAR(10) NOT NULL CHECK (payment_method IN ('CASH', 'VIETQR')),
+    amount NUMERIC(14, 2) NOT NULL CHECK (amount >= 0),
+    discount_amount NUMERIC(14, 2) NOT NULL CHECK (discount_amount >= 0),
+    qty NUMERIC(14, 3) NOT NULL CHECK (qty > 0),
+    created_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS pos_refund_events_store_created_idx
+    ON pos_refund_events (store_id, created_at);
+CREATE INDEX IF NOT EXISTS pos_refund_events_transaction_idx
+    ON pos_refund_events (transaction_id);
+
+CREATE TABLE IF NOT EXISTS pos_refund_event_items (
+    refund_id UUID NOT NULL REFERENCES pos_refund_events(id) ON DELETE RESTRICT,
+    item_id UUID NOT NULL REFERENCES pos_transaction_items(id) ON DELETE RESTRICT,
+    product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    qty NUMERIC(14, 3) NOT NULL CHECK (qty > 0),
+    base_amount NUMERIC(14, 2) NOT NULL CHECK (base_amount >= 0),
+    discount_amount NUMERIC(14, 2) NOT NULL CHECK (discount_amount >= 0),
+    PRIMARY KEY (refund_id, item_id)
+);
+
 -- Copy assortment and shelf settings, never another store's physical stock.
 WITH sample_store AS (
     SELECT inventory.store_id

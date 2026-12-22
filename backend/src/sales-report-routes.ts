@@ -69,8 +69,10 @@ const dailyMetricsSql = (fillDates: boolean) => `
     LEFT JOIN LATERAL (
       SELECT CASE WHEN tx.refund_rounding_version = 0 THEN COALESCE(SUM(item.refunded_amount), 0)
                   ELSE COALESCE(ROUND(SUM(item.refunded_amount) * tx.total_amount /
-                                      NULLIF(SUM(item.line_total), 0), 2), 0) END AS amount,
-             SUM(item.refunded_discount_amount) AS discount
+                                      NULLIF(SUM(item.line_total), 0), 2), 0) END
+               - COALESCE((SELECT SUM(event.amount) FROM pos_refund_events AS event WHERE event.transaction_id = tx.id), 0) AS amount,
+             SUM(item.refunded_discount_amount)
+               - COALESCE((SELECT SUM(event.discount_amount) FROM pos_refund_events AS event WHERE event.transaction_id = tx.id), 0) AS discount
       FROM pos_transaction_items AS item WHERE item.transaction_id = tx.id
     ) AS refunds ON TRUE
     WHERE tx.payment_status IN ('PAID', 'REFUNDED')
@@ -80,7 +82,8 @@ const dailyMetricsSql = (fillDates: boolean) => `
   ),
   pos_items AS (
     SELECT (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
-           tx.store_id, COALESCE(SUM(item.qty - item.refunded_qty), 0)::NUMERIC(14,3) AS items_sold_count
+           tx.store_id, COALESCE(SUM(item.qty - item.refunded_qty +
+             COALESCE((SELECT SUM(refund_item.qty) FROM pos_refund_event_items AS refund_item WHERE refund_item.item_id = item.id), 0)), 0)::NUMERIC(14,3) AS items_sold_count
     FROM pos_transactions AS tx
     JOIN pos_transaction_items AS item ON item.transaction_id = tx.id
     WHERE tx.payment_status IN ('PAID', 'REFUNDED')
@@ -89,7 +92,7 @@ const dailyMetricsSql = (fillDates: boolean) => `
     GROUP BY (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
   ),
   pos AS (
-    SELECT sales.*, COALESCE(items.items_sold_count, 0)::INT AS items_sold_count
+    SELECT sales.*, COALESCE(items.items_sold_count, 0)::NUMERIC(14,3) AS items_sold_count
     FROM pos_sales AS sales
     LEFT JOIN pos_items AS items USING (day, store_id)
   ),
@@ -115,7 +118,7 @@ const dailyMetricsSql = (fillDates: boolean) => `
     GROUP BY (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, sales.store_id
   ),
   legacy AS (
-    SELECT sales.*, COALESCE(items.items_sold_count, 0)::INT AS items_sold_count
+    SELECT sales.*, COALESCE(items.items_sold_count, 0)::NUMERIC(14,3) AS items_sold_count
     FROM legacy_sales AS sales
     LEFT JOIN legacy_items AS items USING (day, store_id)
   ),
@@ -126,27 +129,38 @@ const dailyMetricsSql = (fillDates: boolean) => `
       AND ($3::UUID IS NULL OR issue.store_id = $3::UUID)
     GROUP BY issue.issue_date, issue.store_id
   ),
+  refund_events AS (
+    SELECT (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day, store_id,
+           SUM(amount) AS amount,
+           SUM(amount) FILTER (WHERE payment_method = 'CASH') AS cash_total,
+           SUM(amount) FILTER (WHERE payment_method = 'VIETQR') AS qr_total,
+           SUM(discount_amount) AS discount_total, SUM(qty) AS qty
+    FROM pos_refund_events
+    WHERE (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
+      AND ($3::UUID IS NULL OR store_id = $3::UUID)
+    GROUP BY (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, store_id
+  ),
   combined AS (
-    SELECT COALESCE(reg.day, pos.day, legacy.day, issues.day) AS day,
-           COALESCE(reg.store_id, pos.store_id, legacy.store_id, issues.store_id) AS store_id,
+    SELECT COALESCE(reg.day, pos.day, legacy.day, issues.day, refund.day) AS day,
+           COALESCE(reg.store_id, pos.store_id, legacy.store_id, issues.store_id, refund.store_id) AS store_id,
            CASE WHEN reg.imported THEN reg.total_sales
                 WHEN reg.total_sales IS NOT NULL THEN reg.total_sales + COALESCE(legacy.total_sales, 0)
-                ELSE COALESCE(pos.total_sales, 0) + COALESCE(legacy.total_sales, 0) END AS total_sales,
+                ELSE COALESCE(pos.total_sales, 0) + COALESCE(legacy.total_sales, 0) END - COALESCE(refund.amount, 0) AS total_sales,
            CASE WHEN reg.imported THEN COALESCE(reg.cash_total, 0)
                 WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.cash_total, 0) + COALESCE(legacy.cash_total, 0)
-                ELSE COALESCE(pos.cash_total, 0) + COALESCE(legacy.cash_total, 0) END AS cash_total,
+                ELSE COALESCE(pos.cash_total, 0) + COALESCE(legacy.cash_total, 0) END - COALESCE(refund.cash_total, 0) AS cash_total,
            CASE WHEN reg.imported THEN COALESCE(reg.qr_total, 0)
                 WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.qr_total, 0) + COALESCE(legacy.qr_total, 0)
-                ELSE COALESCE(pos.qr_total, 0) + COALESCE(legacy.qr_total, 0) END AS qr_total,
+                ELSE COALESCE(pos.qr_total, 0) + COALESCE(legacy.qr_total, 0) END - COALESCE(refund.qr_total, 0) AS qr_total,
            CASE WHEN reg.total_sales IS NOT NULL THEN reg.discount_total
-                ELSE COALESCE(pos.discount_total, 0) END AS discount_total,
+                ELSE COALESCE(pos.discount_total, 0) END - COALESCE(refund.discount_total, 0) AS discount_total,
            COALESCE(reg.voucher_total, 0) AS voucher_total,
            CASE WHEN reg.imported THEN reg.customer_count
                 WHEN reg.total_sales IS NOT NULL THEN reg.customer_count + COALESCE(legacy.customer_count, 0)
                 ELSE COALESCE(pos.customer_count, 0) + COALESCE(legacy.customer_count, 0) END AS customer_count,
            CASE WHEN reg.imported THEN reg.items_sold_count
                 WHEN reg.total_sales IS NOT NULL THEN reg.items_sold_count + COALESCE(legacy.items_sold_count, 0)
-                ELSE COALESCE(pos.items_sold_count, 0) + COALESCE(legacy.items_sold_count, 0) END AS items_sold_count,
+                ELSE COALESCE(pos.items_sold_count, 0) + COALESCE(legacy.items_sold_count, 0) END - COALESCE(refund.qty, 0) AS items_sold_count,
            COALESCE(issues.total_amount, NULLIF(reg.write_off_total, 0), 0) AS write_off_amount
     FROM registers AS reg
     FULL JOIN pos ON pos.day = reg.day AND pos.store_id = reg.store_id
@@ -154,6 +168,8 @@ const dailyMetricsSql = (fillDates: boolean) => `
                     AND legacy.store_id = COALESCE(reg.store_id, pos.store_id)
     FULL JOIN issues ON issues.day = COALESCE(reg.day, pos.day, legacy.day)
                     AND issues.store_id = COALESCE(reg.store_id, pos.store_id, legacy.store_id)
+    FULL JOIN refund_events AS refund ON refund.day = COALESCE(reg.day, pos.day, legacy.day, issues.day)
+                    AND refund.store_id = COALESCE(reg.store_id, pos.store_id, legacy.store_id, issues.store_id)
   ),
   date_rows AS (
     ${fillDates ? "SELECT generate_series($1::DATE, $2::DATE, INTERVAL '1 day')::DATE AS day" : "SELECT DISTINCT day FROM combined"}
@@ -461,21 +477,39 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
   }>(
     `WITH sold AS (
        SELECT tx.store_id, item.product_id,
-              SUM(item.qty - item.refunded_qty) FILTER (
+              SUM(item.qty - item.refunded_qty + COALESCE(refunds.qty, 0)) FILTER (
                 WHERE (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE
                   AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
               ) AS current_qty,
-              SUM(item.qty - item.refunded_qty) FILTER (
+              SUM(item.qty - item.refunded_qty + COALESCE(refunds.qty, 0)) FILTER (
                 WHERE (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
                   AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE
               ) AS last_qty
        FROM pos_transactions AS tx
        JOIN pos_transaction_items AS item ON item.transaction_id = tx.id
+       LEFT JOIN LATERAL (
+         SELECT SUM(qty) AS qty FROM pos_refund_event_items WHERE item_id = item.id
+       ) AS refunds ON TRUE
        WHERE tx.payment_status IN ('PAID', 'REFUNDED')
          AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
          AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
          AND ($2::UUID IS NULL OR tx.store_id = $2::UUID)
        GROUP BY tx.store_id, item.product_id
+       UNION ALL
+       SELECT event.store_id, item.product_id,
+              -SUM(item.qty) FILTER (
+                WHERE (event.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE
+                  AND (event.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+              ),
+              -SUM(item.qty) FILTER (
+                WHERE (event.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+                  AND (event.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE
+              )
+       FROM pos_refund_events AS event JOIN pos_refund_event_items AS item ON item.refund_id = event.id
+       WHERE (event.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+         AND (event.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+         AND ($2::UUID IS NULL OR event.store_id = $2::UUID)
+       GROUP BY event.store_id, item.product_id
        UNION ALL
        SELECT sales.store_id, item.product_id,
               SUM(item.qty_sold) FILTER (
@@ -618,6 +652,9 @@ export function createSalesReportRouter(database: Database) {
            UNION ALL
            SELECT 1 FROM pos_transactions
            WHERE store_id = $1 AND (COALESCE(paid_at, created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = $2::DATE
+           UNION ALL
+           SELECT 1 FROM pos_refund_events
+           WHERE store_id = $1 AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = $2::DATE
            LIMIT 1`,
           [storeId, row.registerDate],
         );

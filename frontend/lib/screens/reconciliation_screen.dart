@@ -181,7 +181,15 @@ class _StoreCashRegisterScreenState
             child: Column(
               children: [
                 _line('1. Tiền mặt sau hoàn', money(cash)),
+                _line(
+                  'Hoàn tiền mặt hóa đơn ngày trước',
+                  money(numberOf(summary, 'cash_refunds_previous_days')),
+                ),
                 _line('VietQR sau hoàn', money(qr)),
+                _line(
+                  'Hoàn VietQR hóa đơn ngày trước',
+                  money(numberOf(summary, 'qr_refunds_previous_days')),
+                ),
                 _line(
                   'Số hóa đơn',
                   numberOf(summary, 'bill_count').toInt().toString(),

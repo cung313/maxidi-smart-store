@@ -77,6 +77,7 @@ describe("authentication and role boundaries", () => {
             total_amount: "11000",
             rounding_diff: "500",
             refund_rounding_version: legacyRoundedRefund ? 0 : 1,
+            same_day: true,
             created_at: new Date(),
           }],
           rowCount: 1,

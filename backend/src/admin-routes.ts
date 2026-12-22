@@ -450,12 +450,23 @@ export function createAdminRouter(database: Database) {
          WHERE ($1::DATE IS NULL OR (sale.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE)
            AND ($2::DATE IS NULL OR (sale.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE <= $2::DATE)
          UNION ALL
-         SELECT item.product_id, item.qty - item.refunded_qty, item.line_total - item.refunded_amount
+         SELECT item.product_id,
+                item.qty - item.refunded_qty + COALESCE(refunds.qty, 0),
+                item.line_total - item.refunded_amount + COALESCE(refunds.base_amount, 0)
          FROM pos_transaction_items AS item
          JOIN pos_transactions AS tx ON tx.id = item.transaction_id
+         LEFT JOIN LATERAL (
+           SELECT SUM(qty) AS qty, SUM(base_amount) AS base_amount
+           FROM pos_refund_event_items WHERE item_id = item.id
+         ) AS refunds ON TRUE
          WHERE tx.payment_status IN ('PAID', 'REFUNDED')
            AND ($1::DATE IS NULL OR (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE)
            AND ($2::DATE IS NULL OR (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE <= $2::DATE)
+         UNION ALL
+         SELECT item.product_id, -item.qty, -item.base_amount
+         FROM pos_refund_event_items AS item JOIN pos_refund_events AS refund ON refund.id = item.refund_id
+         WHERE ($1::DATE IS NULL OR (refund.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE)
+           AND ($2::DATE IS NULL OR (refund.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE <= $2::DATE)
        ) AS item
        JOIN products AS product ON product.id = item.product_id
        GROUP BY product.id ORDER BY qty_sold DESC LIMIT 50`,
