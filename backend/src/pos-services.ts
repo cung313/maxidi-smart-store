@@ -117,12 +117,9 @@ export async function postPosInventory(
     quantities.set(line.productId, (quantities.get(line.productId) ?? 0) + line.qty);
   }
   const stocks = await lockPosInventory(client, input.storeId, [...quantities.keys()].sort());
-  for (const [productId, qty] of quantities) {
+  for (const productId of quantities.keys()) {
     const stock = stocks.get(productId);
     if (!stock) throw new HttpError(409, "Product is not stocked at this store", "INSUFFICIENT_STOCK");
-    if (Number(stock.current_qty) < qty) {
-      throw new HttpError(409, "Insufficient shelf stock", "INSUFFICIENT_STOCK");
-    }
   }
   for (const [productId, qty] of quantities) {
     const updated = await client.query<{ current_qty: string }>(

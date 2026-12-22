@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS store_shelf_inventory (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     store_id UUID NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
-    current_qty NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (current_qty >= 0),
+    current_qty NUMERIC(12, 2) NOT NULL DEFAULT 0,
     min_qty NUMERIC(12, 2) NOT NULL DEFAULT 2,
     max_qty NUMERIC(12, 2) NOT NULL DEFAULT 6 CHECK (max_qty > 0),
     shelf_location VARCHAR(50),

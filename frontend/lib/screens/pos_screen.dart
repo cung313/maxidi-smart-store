@@ -115,14 +115,9 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     String mode = 'PLU',
   }) async {
     final id = textOf(product, 'id');
-    final stock = numberOf(product, 'current_qty');
     if (id.isEmpty) return;
     final existing = _cart[id];
     final newQty = (existing?.quantity ?? 0) + quantity;
-    if (stock <= 0 || newQty > stock) {
-      _notice('Tồn kệ không đủ. Hiện còn ${stock.toStringAsFixed(3)}.');
-      return;
-    }
     double price = existing?.unitPrice ?? numberOf(product, 'selling_price');
     if (existing == null && (product['missing_price'] == true || price <= 0)) {
       final controller = TextEditingController();
@@ -591,6 +586,15 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                 ],
               );
             }
+            if (constraints.maxWidth < 600) {
+              return ListView(
+                children: [
+                  SizedBox(height: 240, child: products),
+                  const SizedBox(height: 8),
+                  SizedBox(height: 460, child: cart),
+                ],
+              );
+            }
             return Column(
               children: [
                 Expanded(flex: 5, child: products),
@@ -684,8 +688,14 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                               ),
                               const SizedBox(height: 5),
                               Text(
-                                '${missing ? 'Chưa có giá · nhập thủ công' : money(numberOf(product, 'selling_price'))} · Còn ${numberOf(product, 'current_qty')}',
-                                style: Theme.of(context).textTheme.bodySmall,
+                                '${missing ? 'Chưa có giá · nhập thủ công' : money(numberOf(product, 'selling_price'))} · Tồn sổ: ${numberOf(product, 'current_qty')}',
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color:
+                                          numberOf(product, 'current_qty') <= 0
+                                          ? const Color(0xffdb2777)
+                                          : null,
+                                    ),
                               ),
                             ],
                           ),

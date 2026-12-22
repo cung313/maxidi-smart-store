@@ -29,12 +29,9 @@ export async function createSale(
     const stockByProduct = new Map(inventory.rows.map((row) => [row.product_id, row]));
     const quantities = new Map<string, number>();
     for (const item of input.items) quantities.set(item.productId, (quantities.get(item.productId) ?? 0) + item.qty);
-    for (const [productId, qty] of quantities) {
+    for (const productId of quantities.keys()) {
       const stock = stockByProduct.get(productId);
       if (!stock) throw new HttpError(409, "Product is not stocked at this store", "INSUFFICIENT_STOCK");
-      if (Number(stock.current_qty) < qty) {
-        throw new HttpError(409, "Insufficient shelf stock", "INSUFFICIENT_STOCK");
-      }
     }
 
     const items = input.items.map((item) => {
@@ -186,12 +183,21 @@ export async function receiveWarehouseOrder(
         [line.id, totalReceived, receipt.damagedQty],
       );
       if (receipt.receivedQty > 0) {
-        const stock = await client.query<{ current_qty: string }>(
+        await client.query(
           `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (store_id, product_id)
-           DO UPDATE SET current_qty = store_shelf_inventory.current_qty + EXCLUDED.current_qty,
-                         updated_at = NOW()
+           VALUES ($1, $2, 0)
+           ON CONFLICT (store_id, product_id) DO NOTHING`,
+          [input.storeId, line.product_id],
+        );
+        await client.query(
+          `SELECT current_qty FROM store_shelf_inventory
+           WHERE store_id = $1 AND product_id = $2 FOR UPDATE`,
+          [input.storeId, line.product_id],
+        );
+        const stock = await client.query<{ current_qty: string }>(
+          `UPDATE store_shelf_inventory
+           SET current_qty = current_qty + $3, updated_at = NOW()
+           WHERE store_id = $1 AND product_id = $2
            RETURNING current_qty`,
           [input.storeId, line.product_id, receipt.receivedQty],
         );

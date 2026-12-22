@@ -422,7 +422,8 @@ export function createMSRouter(database: Database) {
         id: string; qty_per_uom: string; lead_time_days: number;
       }>(
         `SELECT product.id, COALESCE(NULLIF(product.qty_per_uom, 0), 1) AS qty_per_uom,
-                dispo.lead_time_days
+                CASE WHEN product.dispo_code = '19' THEN 4
+                     ELSE COALESCE(dispo.lead_time_days, 2) END AS lead_time_days
          FROM products AS product
          JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
          WHERE product.id = ANY($1::UUID[]) AND product.is_active = TRUE
@@ -438,7 +439,7 @@ export function createMSRouter(database: Database) {
       const created = await client.query(
         `INSERT INTO warehouse_orders
            (po_code, store_id, created_by, status, order_date, expected_delivery_date, note)
-           VALUES ($1, $2, $3, 'PENDING', CURRENT_DATE, CURRENT_DATE + $4, $5)
+           VALUES ($1, $2, $3, 'PENDING', CURRENT_DATE, CURRENT_DATE + $4::INTEGER, $5)
          RETURNING *`,
         [poCode, request.principal!.storeId, request.principal!.id, leadTime, body.note ?? null],
       );

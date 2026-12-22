@@ -172,14 +172,9 @@ export function createPosRouter(database: Database) {
         : 0;
       const productIds = [...new Set(body.items.map((item) => item.product_id))].sort();
       const products = await lockPosInventory(client, storeId, productIds);
-      const quantities = new Map<string, number>();
       for (const item of body.items) {
-        quantities.set(item.product_id, (quantities.get(item.product_id) ?? 0) + item.qty);
         const product = products.get(item.product_id);
         if (!product) throw new HttpError(409, "Product is not stocked at this store", "INSUFFICIENT_STOCK");
-        if (Number(product.current_qty) < quantities.get(item.product_id)!) {
-          throw new HttpError(409, "Insufficient shelf stock", "INSUFFICIENT_STOCK");
-        }
         if (product.selling_price == null || Number(product.selling_price) <= 0) {
           if (item.unit_price === undefined || item.unit_price <= 0) {
             throw new HttpError(400, `Set a retail price for ${product.plu} before checkout`, "MISSING_PRICE");

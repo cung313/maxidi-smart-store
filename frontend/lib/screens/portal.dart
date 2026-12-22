@@ -78,68 +78,103 @@ class PortalShell extends ConsumerWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 840;
-        final mobileItems = auth.role == 'ADMIN'
-            ? items
-            : auth.role == 'POS'
+        final mobileItems = auth.role == 'POS'
             ? _posItems
             : <_NavItem>[
-                _msItems[0],
-                _msItems[1],
-                _msItems[2],
+                ...items.take(3),
                 const _NavItem('Thêm', '/more', Icons.more_horiz),
               ];
-        final mobileIndex = selected >= 0 && selected < mobileItems.length
+        final mobileIndex = selected >= 0 && selected < mobileItems.length - 1
             ? selected
+            : auth.role == 'POS'
+            ? 0
             : mobileItems.length - 1;
         return Scaffold(
           body: Row(
             children: [
               if (wide)
-                NavigationRail(
-                  selectedIndex: selected < 0 ? 0 : selected,
-                  labelType: NavigationRailLabelType.all,
-                  backgroundColor: const Color(0xfff1f5f9),
-                  leading: Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 24, 8, 28),
-                    child: Column(
-                      children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.primary,
-                            borderRadius: BorderRadius.circular(15),
-                          ),
-                          child: const Icon(Icons.store, color: Colors.white),
-                        ),
-                        const SizedBox(height: 8),
-                        const Text(
+                Container(
+                  width: 240,
+                  color: const Color(0xfff1f5f9),
+                  child: Column(
+                    children: [
+                      const ListTile(
+                        leading: Icon(Icons.store, color: Color(0xff0284c7)),
+                        title: Text(
                           'MAXIDI',
                           style: TextStyle(fontWeight: FontWeight.w800),
                         ),
-                      ],
-                    ),
-                  ),
-                  destinations: [
-                    for (final item in items)
-                      NavigationRailDestination(
-                        icon: Icon(item.icon),
-                        selectedIcon: Icon(item.icon, fill: 1),
-                        label: Text(item.label),
                       ),
-                  ],
-                  onDestinationSelected: (value) =>
-                      context.go(items[value].path),
-                  trailing: Expanded(
-                    child: Align(
-                      alignment: Alignment.bottomCenter,
-                      child: IconButton(
-                        tooltip: 'Đăng xuất',
-                        onPressed: () =>
-                            ref.read(authControllerProvider).logout(),
-                        icon: const Icon(Icons.logout),
+                      Expanded(
+                        child: Scrollbar(
+                          thumbVisibility: true,
+                          child: ListView(
+                            children: [
+                              for (final group in _navGroups)
+                                if (items.any(
+                                  (item) => group.paths.contains(item.path),
+                                )) ...[
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      16,
+                                      12,
+                                      4,
+                                    ),
+                                    child: Text(
+                                      group.label,
+                                      style: const TextStyle(
+                                        color: Color(0xff64748b),
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                  for (final item in items.where(
+                                    (item) => group.paths.contains(item.path),
+                                  ))
+                                    Container(
+                                      decoration: BoxDecoration(
+                                        color: item.path == path
+                                            ? const Color(0xffe0f2fe)
+                                            : null,
+                                        border: item.path == path
+                                            ? const Border(
+                                                left: BorderSide(
+                                                  color: Color(0xffdb2777),
+                                                  width: 3,
+                                                ),
+                                              )
+                                            : null,
+                                      ),
+                                      child: ListTile(
+                                        dense: true,
+                                        leading: Icon(
+                                          item.icon,
+                                          color: item.path == path
+                                              ? const Color(0xff0284c7)
+                                              : null,
+                                        ),
+                                        title: Text(
+                                          item.label,
+                                          style: TextStyle(
+                                            color: item.path == path
+                                                ? const Color(0xff0284c7)
+                                                : null,
+                                            fontWeight: item.path == path
+                                                ? FontWeight.w700
+                                                : null,
+                                          ),
+                                        ),
+                                        onTap: () => context.go(item.path),
+                                      ),
+                                    ),
+                                ],
+                            ],
+                          ),
+                        ),
                       ),
-                    ),
+                    ],
                   ),
                 ),
               Expanded(
@@ -152,13 +187,11 @@ class PortalShell extends ConsumerWidget {
               ),
             ],
           ),
-          bottomNavigationBar: wide
+          bottomNavigationBar: wide || auth.role == 'POS'
               ? null
               : NavigationBar(
                   indicatorColor: const Color(0xffe0f2fe),
-                  selectedIndex: auth.role == 'ADMIN'
-                      ? (selected < 0 ? 0 : selected)
-                      : mobileIndex,
+                  selectedIndex: mobileIndex,
                   destinations: [
                     for (final item in mobileItems)
                       NavigationDestination(
@@ -167,14 +200,14 @@ class PortalShell extends ConsumerWidget {
                       ),
                   ],
                   onDestinationSelected: (value) {
-                    if (auth.role == 'MS' && value == 3) {
+                    if (auth.role != 'POS' && value == 3) {
                       showModalBottomSheet<void>(
                         context: context,
                         builder: (sheetContext) => SafeArea(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
+                          child: ListView(
+                            shrinkWrap: true,
                             children: [
-                              for (final item in _msItems.skip(3))
+                              for (final item in items.skip(3))
                                 ListTile(
                                   leading: Icon(item.icon),
                                   title: Text(item.label),
@@ -205,44 +238,61 @@ class _PortalHeader extends StatelessWidget {
   final AuthController auth;
 
   @override
-  Widget build(BuildContext context) => Container(
-    height: 68,
-    padding: const EdgeInsets.symmetric(horizontal: 24),
-    decoration: const BoxDecoration(
-      color: Colors.white,
-      border: Border(bottom: BorderSide(color: Color(0xffe7eeeb))),
-    ),
-    child: Row(
-      children: [
-        const Expanded(
-          child: Text(
-            'MAXIDI  /  SMART STORE',
-            style: TextStyle(
-              color: Color(0xff62716c),
-              letterSpacing: .6,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
+  Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 600;
+    return Container(
+      height: compact ? 56 : 68,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 12 : 24),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(bottom: BorderSide(color: Color(0xffe7eeeb))),
+      ),
+      child: Row(
+        children: [
+          if (compact) const Icon(Icons.store, color: Color(0xff0284c7)),
+          if (compact) const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              compact
+                  ? 'MAXIDI · ${auth.user?['store_name'] ?? auth.displayName}'
+                  : 'MAXIDI  /  SMART STORE',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Color(0xff62716c),
+                letterSpacing: .6,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
-        ),
-        const Icon(Icons.circle, size: 9, color: Color(0xffdb2777)),
-        const SizedBox(width: 8),
-        Text(auth.displayName),
-        const SizedBox(width: 8),
-        Chip(
-          label: Text(auth.role ?? 'MS'),
-          visualDensity: VisualDensity.compact,
-          side: BorderSide.none,
-          backgroundColor: const Color(0xffe6f4f1),
-        ),
-        IconButton(
-          tooltip: 'Đăng xuất',
-          onPressed: () => auth.logout(),
-          icon: const Icon(Icons.logout),
-        ),
-      ],
-    ),
-  );
+          if (!compact)
+            const Icon(Icons.circle, size: 9, color: Color(0xffdb2777)),
+          if (!compact) const SizedBox(width: 8),
+          if (!compact)
+            Flexible(
+              child: Text(
+                auth.displayName,
+                overflow: TextOverflow.ellipsis,
+                maxLines: 1,
+              ),
+            ),
+          const SizedBox(width: 8),
+          Chip(
+            label: Text(auth.role ?? 'MS'),
+            visualDensity: VisualDensity.compact,
+            side: BorderSide.none,
+            backgroundColor: const Color(0xffe6f4f1),
+          ),
+          IconButton(
+            tooltip: 'Đăng xuất',
+            onPressed: () => auth.logout(),
+            icon: const Icon(Icons.logout),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _NavItem {
@@ -252,3 +302,33 @@ class _NavItem {
   final String path;
   final IconData icon;
 }
+
+class _NavGroup {
+  const _NavGroup(this.label, this.paths);
+  final String label;
+  final Set<String> paths;
+}
+
+const _navGroups = <_NavGroup>[
+  _NavGroup('TỔNG QUAN', {'/dashboard', '/admin/revenue'}),
+  _NavGroup('BÁN HÀNG & ĐỐI SOÁT', {
+    '/pos',
+    '/reconciliation',
+    '/sales-report',
+  }),
+  _NavGroup('KHO & ĐẶT HÀNG', {
+    '/shelf',
+    '/inbound',
+    '/write-offs',
+    '/audit',
+    '/admin/orders',
+  }),
+  _NavGroup('MẠNG LƯỚI & DỮ LIỆU', {
+    '/stores-map',
+    '/admin/prices',
+    '/barcodes',
+    '/admin/accounts',
+    '/admin/catalog',
+  }),
+  _NavGroup('AI THỊ GIÁC', {'/shelf-audit'}),
+];

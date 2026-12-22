@@ -68,11 +68,13 @@ class MaxidiSmartSearchBar extends StatefulWidget {
 
 class _MaxidiSmartSearchBarState extends State<MaxidiSmartSearchBar> {
   late final FocusNode _focusNode;
+  bool _selectionCommitted = false;
 
   @override
   void initState() {
     super.initState();
     _focusNode = FocusNode(debugLabel: 'MAXIDI smart search')
+      ..addListener(_clearOnRefocus)
       ..onKeyEvent = (node, event) {
         if (event is! KeyDownEvent) return KeyEventResult.ignored;
         if (event.logicalKey != LogicalKeyboardKey.tab &&
@@ -88,8 +90,20 @@ class _MaxidiSmartSearchBarState extends State<MaxidiSmartSearchBar> {
 
   @override
   void dispose() {
+    _focusNode.removeListener(_clearOnRefocus);
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _clearOnRefocus() {
+    if (_focusNode.hasFocus) _clearSelectedQuery();
+  }
+
+  void _clearSelectedQuery() {
+    if (!_selectionCommitted) return;
+    _selectionCommitted = false;
+    widget.controller.clear();
+    widget.onChanged?.call('');
   }
 
   String _title(Map<String, dynamic> item) {
@@ -173,6 +187,7 @@ class _MaxidiSmartSearchBarState extends State<MaxidiSmartSearchBar> {
     );
     widget.onSelected(item);
     _focusNode.requestFocus();
+    _selectionCommitted = true;
   }
 
   Future<void> _showDetailedSearch() async {
@@ -376,12 +391,19 @@ class _MaxidiSmartSearchBarState extends State<MaxidiSmartSearchBar> {
           focusNode: _focusNode,
           displayStringForOption: _title,
           optionsBuilder: (value) => _ranked(value.text),
-          onSelected: widget.onSelected,
+          onSelected: (item) {
+            widget.onSelected(item);
+            _selectionCommitted = true;
+          },
           fieldViewBuilder:
               (context, controller, focusNode, onFieldSubmitted) => TextField(
                 controller: controller,
                 focusNode: focusNode,
-                onChanged: widget.onChanged,
+                onTap: _clearSelectedQuery,
+                onChanged: (value) {
+                  _selectionCommitted = false;
+                  widget.onChanged?.call(value);
+                },
                 onSubmitted: (value) {
                   if (_ranked(value).isEmpty) widget.onSubmitted?.call(value);
                 },

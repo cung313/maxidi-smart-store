@@ -54,10 +54,10 @@ describe("createSale", () => {
     expect(statements.at(-1)).toBe("COMMIT");
   });
 
-  it("rolls back without inserting an order when stock is insufficient", async () => {
+  it("rolls back without inserting an order when the inventory row is missing", async () => {
     const { database, statements } = mockDatabase((text) => {
       if (text.includes("FOR UPDATE OF stock")) {
-        return { rows: [{ product_id: "product-1", current_qty: "1", selling_price: "2.50" }] };
+        return { rows: [] };
       }
       return {};
     });
@@ -98,7 +98,7 @@ describe("receiveWarehouseOrder", () => {
       if (text.includes("FROM warehouse_order_items") && text.includes("FOR UPDATE")) {
         return { rows: [{ id: "line-1", product_id: "product-1", expected_retail_qty: "10", actual_received_retail_qty: "0" }] };
       }
-      if (text.includes("INSERT INTO store_shelf_inventory")) return { rows: [{ current_qty: "6" }] };
+      if (text.includes("UPDATE store_shelf_inventory")) return { rows: [{ current_qty: "6" }] };
       if (text.includes("INSERT INTO shortage_reports")) return { rows: [{ id: "report-1" }] };
       if (text.includes("INSERT INTO shortage_report_items")) shortageItemInserts += 1;
       return { rowCount: 1 };
@@ -114,6 +114,24 @@ describe("receiveWarehouseOrder", () => {
     expect(result).toEqual({ orderId: "order-1", status: "RECEIVED_ISSUE", shortageReportId: "report-1" });
     expect(shortageItemInserts).toBe(2);
     expect(statements.some((sql) => sql.includes("'WH_RECEIVE'"))).toBe(true);
+    expect(statements.some((sql) => sql.includes("SELECT current_qty FROM store_shelf_inventory") && sql.includes("FOR UPDATE"))).toBe(true);
     expect(statements.at(-1)).toBe("COMMIT");
+  });
+
+  it("rejects a repeated receipt before updating stock", async () => {
+    const { database, statements } = mockDatabase((text) => {
+      if (text.includes("FROM warehouse_orders") && text.includes("FOR UPDATE")) {
+        return { rows: [{ id: "order-1", po_code: "PO-1", status: "RECEIVED_OK", store_id: "store-1" }] };
+      }
+      return {};
+    });
+    await expect(receiveWarehouseOrder(database, {
+      orderId: "order-1",
+      storeId: "store-1",
+      userId: "ms-user-1",
+      items: [{ productId: "product-1", receivedQty: 6, damagedQty: 0 }],
+    })).rejects.toMatchObject({ status: 409, code: "INVALID_ORDER_STATE" });
+    expect(statements.some((sql) => sql.includes("UPDATE store_shelf_inventory"))).toBe(false);
+    expect(statements.at(-1)).toBe("ROLLBACK");
   });
 });

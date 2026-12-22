@@ -33,6 +33,7 @@ const pos = {
 describe("authentication and role boundaries", () => {
   let app: ReturnType<typeof createApp>;
   let orderStatus = "PENDING";
+  let posStock = "5";
   let transactionQuery: ReturnType<typeof vi.fn>;
   let databaseQuery: ReturnType<typeof vi.fn>;
   const adminHash = bcrypt.hashSync("correct-password", 4);
@@ -41,6 +42,7 @@ describe("authentication and role boundaries", () => {
 
   beforeEach(() => {
     orderStatus = "PENDING";
+    posStock = "5";
     transactionQuery = vi.fn(async (text: string, values?: unknown[]) => {
       if (text.includes("SELECT product.id AS product_id")) {
         return {
@@ -48,7 +50,7 @@ describe("authentication and role boundaries", () => {
             product_id: forecastProductId,
             plu: "0123",
             name: "Product 123",
-            current_qty: "5",
+            current_qty: posStock,
             selling_price: "10500",
           }],
           rowCount: 1,
@@ -251,6 +253,29 @@ describe("authentication and role boundaries", () => {
         "SELECT role, pos_terminal, default_float_amount, device_mode",
       ),
       [pos.id],
+    );
+    expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("allows checkout at zero book stock and posts the inventory decrement", async () => {
+    posStock = "0";
+    const login = await request(app).post("/api/auth/login").send({
+      username: "pos001",
+      password: "correct-password",
+    });
+    const response = await request(app)
+      .post("/api/pos/checkout")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({
+        payment_method: "CASH",
+        cash_received: 11000,
+        items: [{ product_id: forecastProductId, qty: 1 }],
+      });
+
+    expect(response.status).toBe(201);
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("SET current_qty = current_qty - $3"),
+      [pos.store_id, forecastProductId, 1],
     );
     expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
   });

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Database } from "./db";
+import { inTransaction } from "./db";
 import { requireAdmin } from "./auth";
 import { HttpError } from "./errors";
 import { parse, uuidSchema } from "./validation";
@@ -157,18 +158,29 @@ export function createStoreRouter(database: Database) {
 
   router.post("/", requireAdmin, async (request, response) => {
     const body = parse(createStoreSchema, request.body);
-    const result = await database.query(
-      `INSERT INTO stores
+    const store = await inTransaction(database, async (client) => {
+      const result = await client.query(
+        `INSERT INTO stores
          (store_code, store_name, address, latitude, longitude, region, is_warehouse)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING id, store_code, store_name, address, latitude, longitude, region,
                  is_warehouse, is_active, created_at`,
-      [
-        body.store_code, body.store_name, body.address ?? null, body.latitude ?? null,
-        body.longitude ?? null, body.region ?? null, body.is_warehouse,
-      ],
-    );
-    response.status(201).json(result.rows[0]);
+        [
+          body.store_code, body.store_name, body.address ?? null, body.latitude ?? null,
+          body.longitude ?? null, body.region ?? null, body.is_warehouse,
+        ],
+      );
+      if (!body.is_warehouse) {
+        await client.query(
+          `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
+         SELECT $1, id, 0 FROM products WHERE is_active = TRUE
+         ON CONFLICT (store_id, product_id) DO NOTHING`,
+          [result.rows[0]!.id],
+        );
+      }
+      return result.rows[0];
+    });
+    response.status(201).json(store);
   });
 
   router.patch("/:id", requireAdmin, async (request, response) => {
