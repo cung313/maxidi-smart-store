@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import type { Database } from "./db";
+import type { Database, DbClient } from "./db";
 import { inTransaction } from "./db";
 import { requireStoreRole } from "./auth";
 import { HttpError } from "./errors";
@@ -9,6 +9,9 @@ import { calculateWeightedEan } from "./services";
 import { parse, uuidSchema } from "./validation";
 import {
   calculatePosAmounts,
+  calculateRefundPayment,
+  calculateRevenue,
+  lockOpenStoreDay,
   lockPosInventory,
   openDailyRegister,
   postPosInventory,
@@ -35,6 +38,28 @@ const refundSchema = z.object({
     qty: z.number().finite().positive().max(1_000_000),
   })).min(1).max(100),
 });
+
+const closeRegisterSchema = z.object({
+  ending_drawer_counted: z.number().finite().nonnegative().max(1_000_000_000_000),
+  voucher_total: z.number().finite().nonnegative().max(1_000_000_000_000).default(0),
+  remarks: z.string().trim().max(2000).optional(),
+});
+
+async function ensurePhysicalRegisters(client: DbClient, storeId: string) {
+  await client.query(
+    `INSERT INTO store_cash_registers
+       (register_date, store_id, pos_terminal, starting_drawer, opened_by)
+     SELECT DISTINCT ON (account.pos_terminal)
+       (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, account.store_id,
+       account.pos_terminal, account.default_float_amount, account.id
+     FROM users AS account
+     WHERE account.store_id = $1 AND account.role = 'POS' AND account.is_active = TRUE
+       AND account.device_mode = 'PHYSICAL_POS' AND account.pos_terminal IS NOT NULL
+     ORDER BY account.pos_terminal, account.id
+     ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING`,
+    [storeId],
+  );
+}
 
 function localDateSql() {
   return "(NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE";
@@ -154,6 +179,7 @@ export function createPosRouter(database: Database) {
     const storeId = request.principal!.storeId!;
     const userId = request.principal!.id;
     const result = await inTransaction(database, async (client) => {
+      await lockOpenStoreDay(client, storeId);
       const account = await client.query<{
         role: "MS" | "POS";
         pos_terminal: string | null;
@@ -217,8 +243,8 @@ export function createPosRouter(database: Database) {
            (tx_number, store_id, cashier_user_id, pos_terminal, payment_method, payment_status,
             subtotal, discount_amount, rounding_diff, vat_rate, vat_amount, total_amount,
             cash_received, change_amount, paid_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 CASE WHEN $6 = 'PAID' THEN NOW() ELSE NULL END)
+         VALUES ($1, $2, $3, $4, $5, $6::VARCHAR, $7, $8, $9, $10, $11, $12, $13, $14,
+                 CASE WHEN $6::VARCHAR = 'PAID' THEN NOW() ELSE NULL END)
          RETURNING id, created_at`,
         [
           txNumber, storeId, userId, posTerminal, body.payment_method,
@@ -274,11 +300,12 @@ export function createPosRouter(database: Database) {
   router.post("/transactions/:id/confirm-transfer", async (request, response) => {
     const transactionId = parse(uuidSchema, request.params.id);
     const result = await inTransaction(database, async (client) => {
+      await lockOpenStoreDay(client, request.principal!.storeId!);
       const transaction = await client.query<{
         id: string; store_id: string; pos_terminal: string; payment_method: "CASH" | "VIETQR";
-        payment_status: string; total_amount: string; discount_amount: string;
+        payment_status: string; total_amount: string; discount_amount: string; cashier_user_id: string;
       }>(
-        `SELECT id, store_id, pos_terminal, payment_method, payment_status, total_amount, discount_amount
+        `SELECT id, store_id, pos_terminal, payment_method, payment_status, total_amount, discount_amount, cashier_user_id
          FROM pos_transactions WHERE id = $1 AND store_id = $2 FOR UPDATE`,
         [transactionId, request.principal!.storeId],
       );
@@ -305,6 +332,11 @@ export function createPosRouter(database: Database) {
         discountAmount: Number(item.discount_amount),
         lineTotal: Number(item.line_total),
       }));
+      const cashier = await client.query<{ device_mode: string; default_float_amount: string }>(
+        "SELECT device_mode, default_float_amount FROM users WHERE id = $1",
+        [tx.cashier_user_id],
+      );
+      if (!cashier.rows[0]) throw new HttpError(409, "Không tìm thấy tài khoản thu ngân", "CASHIER_NOT_FOUND");
       await postPosInventory(client, {
         storeId: tx.store_id,
         userId: request.principal!.id,
@@ -324,7 +356,9 @@ export function createPosRouter(database: Database) {
         paymentMethod: "VIETQR",
         itemCount: lines.reduce((sum, line) => sum + line.qty, 0),
         posTerminal: tx.pos_terminal,
-        startingDrawer: 0,
+        startingDrawer: cashier.rows[0].device_mode === "PHYSICAL_POS"
+          ? Number(cashier.rows[0].default_float_amount)
+          : 0,
       });
       return { id: tx.id, payment_status: "PAID", already_paid: false };
     });
@@ -338,16 +372,20 @@ export function createPosRouter(database: Database) {
       throw new HttpError(400, "Duplicate refund lines are not allowed", "VALIDATION_ERROR");
     }
     const result = await inTransaction(database, async (client) => {
+      await lockOpenStoreDay(client, request.principal!.storeId!);
       const txResult = await client.query<{
         id: string; store_id: string; payment_method: "CASH" | "VIETQR";
-        payment_status: string; created_at: Date; pos_terminal: string;
+        payment_status: string; created_at: Date; paid_at: Date | null; pos_terminal: string; total_amount: string;
+        rounding_diff: string; refund_rounding_version: number;
       }>(
-        `SELECT id, store_id, payment_method, payment_status, created_at, pos_terminal
+        `SELECT id, store_id, payment_method, payment_status, created_at, paid_at, pos_terminal, total_amount,
+                rounding_diff, refund_rounding_version
          FROM pos_transactions WHERE id = $1 AND store_id = $2 FOR UPDATE`,
         [transactionId, request.principal!.storeId],
       );
       const tx = txResult.rows[0];
       if (!tx) throw new HttpError(404, "POS transaction not found", "NOT_FOUND");
+      await lockOpenStoreDay(client, tx.store_id, tx.paid_at ?? tx.created_at);
       if (tx.payment_status !== "PAID") {
         throw new HttpError(409, "Only paid transactions can be refunded", "INVALID_PAYMENT_STATE");
       }
@@ -363,22 +401,36 @@ export function createPosRouter(database: Database) {
         [tx.id],
       );
       const byId = new Map(lines.rows.map((line) => [line.id, line]));
+      const originalLineTotal = lines.rows.reduce((sum, line) => sum + Number(line.line_total), 0);
+      const previouslyRefunded = lines.rows.reduce((sum, line) => sum + Number(line.refunded_amount), 0);
+      if (tx.refund_rounding_version === 0 && Number(tx.rounding_diff) !== 0 &&
+          lines.rows.some((line) => Number(line.refunded_qty) > 0)) {
+        throw new HttpError(409, "Hóa đơn đã hoàn một phần theo cách tính cũ; cần đối soát thủ công trước khi hoàn tiếp", "REFUND_RECONCILIATION_REQUIRED");
+      }
       let totalRefund = 0;
       let totalRefundDiscount = 0;
       let totalRefundQty = 0;
       for (const requested of body.items) {
         const line = byId.get(requested.item_id);
         if (!line || !line.product_id) throw new HttpError(400, "Refund item is not part of this receipt", "INVALID_REFUND");
-        const remainingQty = Number(line.qty) - Number(line.refunded_qty);
-        if (requested.qty > remainingQty) throw new HttpError(400, "Refund quantity exceeds the unrefunded quantity", "INVALID_REFUND");
+        const requestedMillis = Math.round(requested.qty * 1000);
+        if (requestedMillis === 0 || Math.abs(requested.qty * 1000 - requestedMillis) > 0.000001) {
+          throw new HttpError(400, "Số lượng hoàn chỉ được có tối đa 3 chữ số thập phân", "INVALID_REFUND");
+        }
+        const remainingMillis = Math.round(Number(line.qty) * 1000) - Math.round(Number(line.refunded_qty) * 1000);
+        if (requestedMillis > remainingMillis) throw new HttpError(400, "Refund quantity exceeds the unrefunded quantity", "INVALID_REFUND");
         const remainingAmount = Number(line.line_total) - Number(line.refunded_amount);
-        const refundAmount = requested.qty === remainingQty
+        const refundAmount = requestedMillis === remainingMillis
           ? Math.round(remainingAmount * 100) / 100
-          : Math.round(Number(line.line_total) * requested.qty / Number(line.qty) * 100) / 100;
+          : Math.max(0, Math.min(remainingAmount,
+            Math.round(Number(line.line_total) * (Number(line.refunded_qty) + requested.qty) / Number(line.qty) * 100) / 100
+              - Number(line.refunded_amount)));
         const remainingDiscount = Number(line.discount_amount) - Number(line.refunded_discount_amount);
-        const refundDiscount = requested.qty === remainingQty
+        const refundDiscount = requestedMillis === remainingMillis
           ? Math.round(remainingDiscount * 100) / 100
-          : Math.round(Number(line.discount_amount) * requested.qty / Number(line.qty) * 100) / 100;
+          : Math.max(0, Math.min(remainingDiscount,
+            Math.round(Number(line.discount_amount) * (Number(line.refunded_qty) + requested.qty) / Number(line.qty) * 100) / 100
+              - Number(line.refunded_discount_amount)));
         totalRefund += refundAmount;
         totalRefundDiscount += refundDiscount;
         totalRefundQty += requested.qty;
@@ -418,14 +470,18 @@ export function createPosRouter(database: Database) {
       }
       const fullyRefunded = lines.rows.every((line) => {
         const requested = body.items.find((item) => item.item_id === line.id);
-        return Number(line.refunded_qty) + (requested?.qty ?? 0) >= Number(line.qty);
+        return Math.round(Number(line.refunded_qty) * 1000) + Math.round((requested?.qty ?? 0) * 1000)
+          >= Math.round(Number(line.qty) * 1000);
       });
+      totalRefund = calculateRefundPayment(
+        Number(tx.total_amount), originalLineTotal, previouslyRefunded, totalRefund,
+      );
       await client.query(
-        `UPDATE pos_transactions SET payment_status = $2
+        `UPDATE pos_transactions SET payment_status = $2, refund_rounding_version = 1
          WHERE id = $1`,
         [tx.id, fullyRefunded ? "REFUNDED" : "PAID"],
       );
-      const registerDate = tx.created_at;
+      const registerDate = tx.paid_at ?? tx.created_at;
       await client.query(
         `UPDATE store_cash_registers
          SET total_sales = GREATEST(COALESCE(total_sales, 0) - $3, 0),
@@ -468,6 +524,102 @@ export function createPosRouter(database: Database) {
       total_sales: 0, bill_count: 0, cash_total: 0, qr_total: 0,
       discount_total: 0, items_sold_count: 0, average_basket: 0, status: "Open",
     });
+  });
+
+  router.post("/registers/today/open", async (request, response) => {
+    if (request.principal!.role !== "MS") throw new HttpError(403, "Chỉ quản lý cửa hàng được đối soát", "FORBIDDEN");
+    await inTransaction(database, async (client) => {
+      await lockOpenStoreDay(client, request.principal!.storeId!);
+      await ensurePhysicalRegisters(client, request.principal!.storeId!);
+    });
+    response.json({ status: "Open" });
+  });
+
+  router.get("/registers/today", async (request, response) => {
+    if (request.principal!.role !== "MS") throw new HttpError(403, "Chỉ quản lý cửa hàng được đối soát", "FORBIDDEN");
+    const storeId = request.principal!.storeId!;
+    const result = await database.query<{
+      starting_drawer: string; cash_sales_net: string; vietqr_sales_net: string;
+      discount_total: string; voucher_total: string; total_sales: string;
+      write_off_total: string; bill_count: number;
+      ending_drawer_counted: string | null; closed_at: Date | null;
+    }>(
+      `SELECT COALESCE(SUM(reg.starting_drawer), 0)::TEXT AS starting_drawer,
+              (COALESCE(SUM(reg.net_cash_receipt), 0) + COALESCE(MAX(legacy.cash_total), 0))::TEXT AS cash_sales_net,
+              (COALESCE(SUM(reg.qr_pay_total), 0) + COALESCE(MAX(legacy.qr_total), 0))::TEXT AS vietqr_sales_net,
+              COALESCE(SUM(reg.discount_total), 0)::TEXT AS discount_total,
+              COALESCE(SUM(reg.voucher_total), 0)::TEXT AS voucher_total,
+              (COALESCE(SUM(reg.total_sales), 0) + COALESCE(MAX(legacy.total_sales), 0))::TEXT AS total_sales,
+              COALESCE((SELECT SUM(issue.total_amount) FROM goods_issues AS issue
+                        WHERE issue.store_id = $1 AND issue.issue_date = ${localDateSql()}
+                          AND issue.status = 'POSTED'), SUM(reg.write_off_total), 0)::TEXT AS write_off_total,
+              (COALESCE(SUM(reg.customer_count), 0) + COALESCE(MAX(legacy.bill_count), 0))::INT AS bill_count,
+              closure.ending_drawer_counted::TEXT, closure.closed_at
+       FROM (SELECT $1::UUID AS store_id) AS target
+       LEFT JOIN store_cash_registers AS reg ON reg.store_id = target.store_id
+          AND reg.register_date = ${localDateSql()}
+       LEFT JOIN store_day_closures AS closure ON closure.store_id = target.store_id
+          AND closure.register_date = ${localDateSql()}
+       LEFT JOIN LATERAL (
+         SELECT SUM(total_amount) AS total_sales,
+                SUM(total_amount) FILTER (WHERE payment_method = 'CASH') AS cash_total,
+                SUM(total_amount) FILTER (WHERE payment_method = 'VIETQR') AS qr_total,
+                COUNT(*) AS bill_count
+         FROM sales_orders
+         WHERE store_id = target.store_id
+           AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = ${localDateSql()}
+       ) AS legacy ON TRUE
+       GROUP BY closure.ending_drawer_counted, closure.closed_at`,
+      [storeId],
+    );
+    const row = result.rows[0]!;
+    const amounts = calculateRevenue(Number(row.total_sales), Number(row.discount_total),
+      Number(row.voucher_total), Number(row.write_off_total));
+    const expected = Number(row.starting_drawer) + Number(row.cash_sales_net);
+    response.json({
+      ...row,
+      gross_sales: amounts.grossSales,
+      net_revenue: amounts.netRevenue,
+      expected_ending_cash: expected,
+      cash_variance: row.ending_drawer_counted == null ? null : Number(row.ending_drawer_counted) - expected,
+      status: row.closed_at ? "Closed" : "Open",
+    });
+  });
+
+  router.post("/registers/today/close", async (request, response) => {
+    if (request.principal!.role !== "MS") throw new HttpError(403, "Chỉ quản lý cửa hàng được chốt ca", "FORBIDDEN");
+    const body = parse(closeRegisterSchema, request.body);
+    const storeId = request.principal!.storeId!;
+    await inTransaction(database, async (client) => {
+      await lockOpenStoreDay(client, storeId);
+      await ensurePhysicalRegisters(client, storeId);
+      const pending = await client.query(
+        `SELECT id FROM pos_transactions
+         WHERE store_id = $1 AND payment_status = 'PENDING'
+         LIMIT 1`,
+        [storeId],
+      );
+      if (pending.rows[0]) throw new HttpError(409, "Còn giao dịch VietQR chưa xác nhận", "PENDING_PAYMENT");
+      await client.query(
+        `INSERT INTO store_cash_registers (register_date, store_id, pos_terminal, starting_drawer, opened_by)
+         VALUES (${localDateSql()}, $1, 'MS', 0, $2)
+         ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING`,
+        [storeId, request.principal!.id],
+      );
+      await client.query(
+        `UPDATE store_cash_registers
+         SET voucher_total = CASE WHEN pos_terminal = 'MS' THEN $2 ELSE voucher_total END,
+             status = 'Closed', closed_by = $3, closed_at = NOW(), updated_at = NOW()
+         WHERE store_id = $1 AND register_date = ${localDateSql()}`,
+        [storeId, body.voucher_total, request.principal!.id],
+      );
+      await client.query(
+        `INSERT INTO store_day_closures (store_id, register_date, ending_drawer_counted, remarks, closed_by)
+         VALUES ($1, ${localDateSql()}, $2, $3, $4)`,
+        [storeId, body.ending_drawer_counted, body.remarks ?? null, request.principal!.id],
+      );
+    });
+    response.json({ status: "Closed" });
   });
 
   router.get("/transactions", async (request, response) => {

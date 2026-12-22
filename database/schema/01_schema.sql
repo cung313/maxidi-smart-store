@@ -143,12 +143,13 @@ CREATE TABLE IF NOT EXISTS warehouse_orders (
     store_id UUID NOT NULL REFERENCES stores(id) ON DELETE RESTRICT,
     created_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     status VARCHAR(20) NOT NULL CHECK (
-        status IN ('PENDING', 'APPROVED', 'SENT_TO_WH', 'IN_TRANSIT', 'RECEIVED_OK', 'RECEIVED_ISSUE')
+        status IN ('PENDING', 'APPROVED', 'SENT_TO_WH', 'IN_TRANSIT', 'RECEIVED_OK', 'RECEIVED_ISSUE', 'REJECTED', 'CANCELLED')
     ),
     order_date DATE NOT NULL DEFAULT CURRENT_DATE,
     expected_delivery_date DATE NOT NULL,
     received_at TIMESTAMPTZ,
-    note TEXT
+    note TEXT,
+    status_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS warehouse_order_items (

@@ -34,6 +34,7 @@ describe("authentication and role boundaries", () => {
   let app: ReturnType<typeof createApp>;
   let orderStatus = "PENDING";
   let posStock = "5";
+  let legacyRoundedRefund = false;
   let transactionQuery: ReturnType<typeof vi.fn>;
   let databaseQuery: ReturnType<typeof vi.fn>;
   const adminHash = bcrypt.hashSync("correct-password", 4);
@@ -43,7 +44,11 @@ describe("authentication and role boundaries", () => {
   beforeEach(() => {
     orderStatus = "PENDING";
     posStock = "5";
+    legacyRoundedRefund = false;
     transactionQuery = vi.fn(async (text: string, values?: unknown[]) => {
+      if (text.includes("SELECT id FROM stores WHERE id = $1 FOR UPDATE")) {
+        return { rows: [{ id: ms.store_id }], rowCount: 1 };
+      }
       if (text.includes("SELECT product.id AS product_id")) {
         return {
           rows: [{
@@ -69,6 +74,9 @@ describe("authentication and role boundaries", () => {
             store_id: pos.store_id,
             payment_method: "CASH",
             payment_status: "PAID",
+            total_amount: "11000",
+            rounding_diff: "500",
+            refund_rounding_version: legacyRoundedRefund ? 0 : 1,
             created_at: new Date(),
           }],
           rowCount: 1,
@@ -81,10 +89,10 @@ describe("authentication and role boundaries", () => {
             product_id: forecastProductId,
             plu: "0123",
             qty: "1",
-            refunded_qty: "0",
+            refunded_qty: legacyRoundedRefund ? "0.5" : "0",
             line_total: "10500",
             discount_amount: "0",
-            refunded_amount: "0",
+            refunded_amount: legacyRoundedRefund ? "5250" : "0",
             refunded_discount_amount: "0",
           }],
           rowCount: 1,
@@ -93,8 +101,8 @@ describe("authentication and role boundaries", () => {
       if (text.includes("SELECT current_qty FROM store_shelf_inventory")) {
         return { rows: [{ current_qty: "4" }], rowCount: 1 };
       }
-      if (text.includes("SELECT id FROM store_cash_registers")) {
-        return { rows: [{ id: "b5a156a4-07a8-424f-8795-08ac26fce423" }], rowCount: 1 };
+      if (text.includes("SELECT id, status FROM store_cash_registers")) {
+        return { rows: [{ id: "b5a156a4-07a8-424f-8795-08ac26fce423", status: "Open" }], rowCount: 1 };
       }
       if (text.includes("SELECT role, pos_terminal, default_float_amount, device_mode")) {
         return {
@@ -308,6 +316,7 @@ describe("authentication and role boundaries", () => {
       username: "pos001",
       password: "correct-password",
     });
+
     const transactionId = "8a23c8a9-6597-4e16-a4cc-b83e8bc56134";
     const response = await request(app)
       .post(`/api/pos/transactions/${transactionId}/refund`)
@@ -319,13 +328,28 @@ describe("authentication and role boundaries", () => {
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({
       payment_status: "PAID",
-      refunded_amount: 5250,
+      refunded_amount: 5500,
     });
     expect(transactionQuery).toHaveBeenCalledWith(
       expect.stringContaining("refunded_amount = refunded_amount + $3"),
       ["de9dbb16-277e-4d35-9f88-6c8c42f5e883", 0.5, 5250, 0],
     );
     expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("requires reconciliation before continuing an old rounded partial refund", async () => {
+    legacyRoundedRefund = true;
+    const login = await request(app).post("/api/auth/login").send({
+      username: "pos001",
+      password: "correct-password",
+    });
+    const response = await request(app)
+      .post("/api/pos/transactions/8a23c8a9-6597-4e16-a4cc-b83e8bc56134/refund")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({ items: [{ item_id: "de9dbb16-277e-4d35-9f88-6c8c42f5e883", qty: 0.5 }] });
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("REFUND_RECONCILIATION_REQUIRED");
+    expect(transactionQuery).toHaveBeenCalledWith("ROLLBACK");
   });
 
   it("imports a validated Excel daily report with flexible headers", async () => {
@@ -397,6 +421,60 @@ describe("authentication and role boundaries", () => {
       "SELECT status FROM warehouse_orders WHERE id = $1 FOR UPDATE",
       [warehouseOrderId],
     );
+  });
+
+  it("requires a reason to reject a pending warehouse order", async () => {
+    const login = await request(app).post("/api/auth/login").send({
+      username: "admin",
+      password: "correct-password",
+    });
+    const endpoint = `/api/admin/warehouse-orders/${warehouseOrderId}/status`;
+    const authorization = `Bearer ${login.body.access_token}`;
+    const missing = await request(app).patch(endpoint)
+      .set("Authorization", authorization).send({ status: "REJECTED" });
+    expect(missing.status).toBe(400);
+    const rejected = await request(app).patch(endpoint)
+      .set("Authorization", authorization)
+      .send({ status: "REJECTED", reason: "Không đủ hàng" });
+    expect(rejected.status).toBe(200);
+    expect(rejected.body.status).toBe("REJECTED");
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("status_reason = $3"),
+      [warehouseOrderId, "REJECTED", "Không đủ hàng"],
+    );
+    const retry = await request(app).patch(endpoint)
+      .set("Authorization", authorization)
+      .send({ status: "REJECTED", reason: "Không đủ hàng" });
+    expect(retry.status).toBe(409);
+  });
+
+  it("creates an order for the JWT store with the Dispo lead time", async () => {
+    const login = await request(app).post("/api/auth/login").send({
+      username: "ms001", password: "correct-password",
+    });
+    const baseQuery = transactionQuery.getMockImplementation()!;
+    transactionQuery.mockImplementation(async (text: string, values?: unknown[]) => {
+      if (text.includes("SELECT product.id, COALESCE(NULLIF(product.qty_per_uom")) {
+        return { rows: [{ id: forecastProductId, qty_per_uom: "1", lead_time_days: 4 }], rowCount: 1 };
+      }
+      if (text.includes("INSERT INTO warehouse_orders")) {
+        return { rows: [{ id: warehouseOrderId, status: "PENDING" }], rowCount: 1 };
+      }
+      return baseQuery(text, values);
+    });
+    const response = await request(app).post("/api/ms/warehouse-orders")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({ items: [{ product_id: forecastProductId, ordered_uom_qty: 2 }] });
+    expect(response.status).toBe(201);
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("CURRENT_DATE + $4::INTEGER"),
+      [expect.any(String), ms.store_id, ms.id, 4, null],
+    );
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("INSERT INTO warehouse_order_items"),
+      [warehouseOrderId, forecastProductId, 2, "1", 2],
+    );
+    expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
   });
 
   it("aggregates forecast data and saves all products in one batch", async () => {

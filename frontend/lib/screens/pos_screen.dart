@@ -31,7 +31,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
   Timer? _searchTimer;
   String? _dispo;
   int _tab = 0;
-  String _payment = 'CASH';
   bool _loading = false;
   List<Json> _products = [];
   List<Json> _transactions = [];
@@ -253,7 +252,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     final discount = _discountValue;
     final cash = double.tryParse(_cashReceived.text) ?? _cashTotal;
     setState(() {
-      _payment = paymentMethod;
       _loading = true;
     });
     try {
@@ -317,13 +315,21 @@ class _PosScreenState extends ConsumerState<PosScreen> {
             children: [
               Text('Hóa đơn ${textOf(transaction, 'tx_number')}'),
               const SizedBox(height: 8),
-              Text(money(numberOf(transaction, 'total_amount'))),
+              Text(
+                money(
+                  numberOf(
+                    transaction,
+                    'totalAmount',
+                    numberOf(transaction, 'total_amount'),
+                  ),
+                ),
+              ),
               const SizedBox(height: 14),
               if (configured && payload.isNotEmpty)
                 QrImageView(data: payload, size: 220)
               else
                 const Text(
-                  'Chưa cấu hình VietQR. Giao dịch vẫn đang chờ xác nhận.',
+                  'Chưa cấu hình VietQR. Kiểm tra chuyển khoản bằng thông tin ngân hàng của cửa hàng.',
                 ),
               const SizedBox(height: 8),
               const Text(
@@ -339,7 +345,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
             child: const Text('Để sau'),
           ),
           FilledButton.icon(
-            onPressed: configured ? () => Navigator.pop(context, true) : null,
+            onPressed: () => Navigator.pop(context, true),
             icon: const Icon(Icons.verified_outlined),
             label: const Text('Xác nhận đã nhận chuyển khoản'),
           ),
@@ -389,7 +395,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
       ..writeln('$storeCode · $storeName')
       ..writeln(textOf(user, 'pos_terminal', 'MS'))
       ..writeln('Hóa đơn: ${textOf(receipt, 'tx_number')}')
-      ..writeln('--------------------------------');
+      ..writeln('--------------------------------')
+      ..writeln('SL / Mục / Giá / Tổng / V08');
     for (final item in items) {
       final name = textOf(item, 'productName', textOf(item, 'product_name'));
       final quantity = numberOf(item, 'qty');
@@ -404,15 +411,21 @@ class _PosScreenState extends ConsumerState<PosScreen> {
         numberOf(item, 'line_total'),
       );
       text.writeln(
-        '$name  ${quantity.toStringAsFixed(3)} × ${money(unitPrice)}',
+        '${quantity.toStringAsFixed(3)} / $name / ${money(unitPrice)}',
       );
-      text.writeln('  ${money(lineTotal)}');
+      text.writeln('  ${money(lineTotal)} / V08');
     }
     text
       ..writeln('--------------------------------')
-      ..writeln('VAT V08: ${money(numberOf(receipt, 'vat_amount'))}')
-      ..writeln('Làm tròn: ${money(numberOf(receipt, 'rounding_diff'))}')
-      ..writeln('Tổng: ${money(numberOf(receipt, 'total_amount'))}')
+      ..writeln(
+        'VAT V08: ${money(numberOf(receipt, 'vatAmount', numberOf(receipt, 'vat_amount')))}',
+      )
+      ..writeln(
+        'Làm tròn: ${money(numberOf(receipt, 'roundingDiff', numberOf(receipt, 'rounding_diff')))}',
+      )
+      ..writeln(
+        'Tổng: ${money(numberOf(receipt, 'totalAmount', numberOf(receipt, 'total_amount')))}',
+      )
       ..writeln('Đã nhận: ${money(numberOf(receipt, 'cash_received'))}')
       ..writeln('Tiền thối: ${money(numberOf(receipt, 'change_amount'))}')
       ..writeln(
@@ -514,8 +527,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
             spacing: 8,
             children: [
               _tabButton('Bán hàng', 0),
+              _tabButton('Hóa đơn & hoàn', 2),
               _tabButton('Doanh thu ca', 1),
-              _tabButton('Hóa đơn & hoàn hàng', 2),
             ],
           ),
           const SizedBox(height: 12),
@@ -582,16 +595,31 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                 children: [
                   Expanded(flex: 6, child: products),
                   const SizedBox(width: 14),
-                  Expanded(flex: 4, child: cart),
+                  Expanded(
+                    flex: 4,
+                    child: Column(
+                      children: [
+                        Expanded(child: cart),
+                        _paymentPanel(),
+                      ],
+                    ),
+                  ),
                 ],
               );
             }
             if (constraints.maxWidth < 600) {
-              return ListView(
+              return Column(
                 children: [
-                  SizedBox(height: 240, child: products),
-                  const SizedBox(height: 8),
-                  SizedBox(height: 460, child: cart),
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        SizedBox(height: 220, child: products),
+                        const SizedBox(height: 8),
+                        SizedBox(height: 200, child: cart),
+                      ],
+                    ),
+                  ),
+                  _paymentPanel(),
                 ],
               );
             }
@@ -600,6 +628,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                 Expanded(flex: 5, child: products),
                 const SizedBox(height: 8),
                 Expanded(flex: 5, child: cart),
+                _paymentPanel(),
               ],
             );
           },
@@ -663,7 +692,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                         : 1,
                     crossAxisSpacing: 8,
                     mainAxisSpacing: 8,
-                    childAspectRatio: 2.8,
+                    childAspectRatio: 2.3,
                   ),
                   itemBuilder: (context, index) {
                     final product = _products[index];
@@ -689,6 +718,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                               const SizedBox(height: 5),
                               Text(
                                 '${missing ? 'Chưa có giá · nhập thủ công' : money(numberOf(product, 'selling_price'))} · Tồn sổ: ${numberOf(product, 'current_qty')}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(
                                       color:
@@ -737,16 +768,24 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                       : physical
                       ? 'Đầu ca ${money(float)}'
                       : 'Giả lập điện thoại — chưa gắn két máy POS thật';
-                  return ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 250),
-                    child: Chip(
-                      avatar: const Icon(Icons.account_balance_wallet_outlined),
-                      label: Text(label, softWrap: true),
-                      backgroundColor: !isPos
-                          ? const Color(0xfff1f5f9)
-                          : physical
-                          ? const Color(0xffe0f2fe)
-                          : const Color(0xfffce7f3),
+                  return Flexible(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 250),
+                      child: Chip(
+                        avatar: const Icon(
+                          Icons.account_balance_wallet_outlined,
+                        ),
+                        label: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        backgroundColor: !isPos
+                            ? const Color(0xfff1f5f9)
+                            : physical
+                            ? const Color(0xffe0f2fe)
+                            : const Color(0xfffce7f3),
+                      ),
                     ),
                   );
                 },
@@ -781,88 +820,110 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                     ],
                   ),
           ),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _discount,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(labelText: 'Giảm giá (₫)'),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: TextField(
-                  controller: _cashReceived,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  decoration: const InputDecoration(labelText: 'Khách đưa (₫)'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final compact = constraints.maxWidth < 480;
-              final buttons = [
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size.fromHeight(54),
-                    backgroundColor: const Color(0xff0284c7),
-                  ),
-                  onPressed: _loading || _cart.isEmpty
-                      ? null
-                      : () => _checkoutWithPayment('CASH'),
-                  icon: const Icon(Icons.payments_outlined),
-                  label: Text('Tiền mặt · ${money(_cashTotal)}'),
-                ),
-                FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size.fromHeight(54),
-                    foregroundColor: const Color(0xff9d174d),
-                    backgroundColor: const Color(0xfffce7f3),
-                  ),
-                  onPressed: _loading || _cart.isEmpty
-                      ? null
-                      : () => _checkoutWithPayment('VIETQR'),
-                  icon: const Icon(Icons.qr_code_2),
-                  label: const Text('Chuyển khoản (VietQR)'),
-                ),
-              ];
-              return compact
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        buttons[0],
-                        const SizedBox(height: 8),
-                        buttons[1],
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        Expanded(child: buttons[0]),
-                        const SizedBox(width: 8),
-                        Expanded(child: buttons[1]),
-                      ],
-                    );
-            },
-          ),
-          const SizedBox(height: 6),
-          Text('Tạm tính: ${money(_subtotal)} · VAT V08 đã gồm trong giá'),
-          Text('Giảm giá: ${money(_discountValue)}'),
-          Text(
-            'Thanh toán: ${money(_payment == 'CASH' ? _cashTotal : math.max(0, _subtotal - _discountValue))}',
-            style: Theme.of(
-              context,
-            ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
-          ),
         ],
       ),
     ),
   );
+
+  Widget _paymentPanel() {
+    final received = double.tryParse(_cashReceived.text) ?? _cashTotal;
+    return SafeArea(
+      top: false,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _discount,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        labelText: 'Giảm giá (₫)',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _cashReceived,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        labelText: 'Khách đưa (₫)',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              SizedBox(
+                height: 38,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [
+                    for (final option in <(String, double)>[
+                      ('Đủ tiền', _cashTotal),
+                      ('50k', 50000),
+                      ('100k', 100000),
+                      ('200k', 200000),
+                      ('500k', 500000),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: TextButton(
+                          onPressed: () => setState(() {
+                            _cashReceived.text = option.$2.toStringAsFixed(0);
+                          }),
+                          child: Text(option.$1),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Text(
+                'Tiền mặt: ${money(_cashTotal)} · Thối: ${money(math.max(0, received - _cashTotal))}',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: _loading || _cart.isEmpty
+                          ? null
+                          : () => _checkoutWithPayment('CASH'),
+                      child: const Text('Tiền mặt'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.tonal(
+                      onPressed: _loading || _cart.isEmpty
+                          ? null
+                          : () => _checkoutWithPayment('VIETQR'),
+                      child: const Text(
+                        'Chuyển khoản (VietQR)',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _shiftView() {
     final summary = _summary ?? {};

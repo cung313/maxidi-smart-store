@@ -9,6 +9,9 @@ function mockDatabase(
   const client = {
     query: vi.fn(async (text: string, values?: readonly unknown[]) => {
       statements.push(text);
+      if (text.includes("SELECT id FROM stores WHERE id = $1 FOR UPDATE")) {
+        return { rows: [{ id: "store-1" }], rowCount: 1, command: "", oid: 0, fields: [] };
+      }
       const result = await queryHandler(text, values);
       return {
         rows: result.rows ?? [],
@@ -68,7 +71,8 @@ describe("createSale", () => {
       paymentMethod: "VIETQR",
       items: [{ productId: "product-1", qty: 2, scanMode: "BARCODE" }],
     })).rejects.toMatchObject({ status: 409, code: "INSUFFICIENT_STOCK" });
-    expect(statements).toEqual(["BEGIN", expect.stringContaining("FOR UPDATE OF stock"), "ROLLBACK"]);
+    expect(statements.at(-1)).toBe("ROLLBACK");
+    expect(statements.some((sql) => sql.includes("FOR UPDATE OF stock"))).toBe(true);
     expect(statements.some((sql) => sql.includes("INSERT INTO sales_orders"))).toBe(false);
   });
 });

@@ -105,10 +105,12 @@ class _BarcodesScreenState extends ConsumerState<BarcodesScreen> {
       .replaceAll('"', '&quot;')
       .replaceAll("'", '&#39;');
 
-  Future<void> _print(List<Json> products) async {
-    final labels = products
-        .where((product) => _selected.contains(textOf(product, 'id')))
-        .toList();
+  Future<void> _print(List<Json> products, {bool entireGroup = false}) async {
+    final labels = entireGroup
+        ? products
+        : products
+              .where((product) => _selected.contains(textOf(product, 'id')))
+              .toList();
     if (labels.isEmpty) {
       _notice('Chọn ít nhất một sản phẩm để in.');
       return;
@@ -240,6 +242,26 @@ class _BarcodesScreenState extends ConsumerState<BarcodesScreen> {
                       DropdownMenuItem(value: code, child: Text('Dispo $code')),
                   ],
                   onChanged: (value) => setState(() => _dispo = value ?? ''),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: _printing || !kIsWeb || _dispo.isEmpty
+                      ? null
+                      : () {
+                          final group = all
+                              .where(
+                                (product) =>
+                                    textOf(product, 'dispo_code') == _dispo,
+                              )
+                              .toList();
+                          setState(
+                            () => _selected.addAll(
+                              group.map((product) => textOf(product, 'id')),
+                            ),
+                          );
+                          _print(group, entireGroup: true);
+                        },
+                  icon: const Icon(Icons.print_outlined),
+                  label: const Text('Chọn & In cả nhóm Dispo'),
                 ),
                 DropdownButton<String>(
                   value: _status,

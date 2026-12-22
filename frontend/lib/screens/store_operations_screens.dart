@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -14,7 +15,7 @@ import '../core/auth_controller.dart' show authControllerProvider;
 import '../core/format.dart';
 import '../core/widgets.dart';
 
-const _mapCenter = LatLng(10.9834, 106.6697);
+const _mapCenter = LatLng(10.9804, 106.6650);
 
 String _dateString(DateTime value) =>
     '${value.year.toString().padLeft(4, '0')}-'
@@ -383,6 +384,7 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                     columns: const [
                       DataColumn(label: Text('Ngày')),
                       DataColumn(label: Text('Doanh thu')),
+                      DataColumn(label: Text('Doanh thu ròng')),
                       DataColumn(label: Text('Hủy / %')),
                       DataColumn(label: Text('Giảm / %')),
                       DataColumn(label: Text('Tiền mặt / %')),
@@ -397,6 +399,7 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                           cells: [
                             DataCell(Text(formatDateVn(textOf(row, 'date')))),
                             DataCell(Text(money(numberOf(row, 'total_sales')))),
+                            DataCell(Text(money(numberOf(row, 'net_revenue')))),
                             DataCell(
                               Text(
                                 '${money(numberOf(row, 'write_off_amount'))} / ${numberOf(row, 'write_off_pct')}%',
@@ -563,9 +566,11 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                       DataColumn(label: Text('Tuần này'), numeric: true),
                       DataColumn(label: Text('Tuần trước'), numeric: true),
                       DataColumn(label: Text('WoW %')),
-                      DataColumn(label: Text('Hủy'), numeric: true),
-                      DataColumn(label: Text('Giảm giá'), numeric: true),
+                      DataColumn(label: Text('Doanh thu ròng'), numeric: true),
+                      DataColumn(label: Text('Hủy / %'), numeric: true),
+                      DataColumn(label: Text('Giảm giá / %'), numeric: true),
                       DataColumn(label: Text('Hóa đơn'), numeric: true),
+                      DataColumn(label: Text('SL bán'), numeric: true),
                     ],
                     rows: [
                       for (final day in days)
@@ -583,11 +588,21 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                                     : '${numberOf(day, 'wow_pct')}%',
                               ),
                             ),
+                            DataCell(Text(money(numberOf(day, 'net_revenue')))),
                             DataCell(
-                              Text(money(numberOf(day, 'write_off_amount'))),
+                              Text(
+                                '${money(numberOf(day, 'write_off_amount'))} / ${numberOf(day, 'write_off_pct')}%',
+                              ),
                             ),
                             DataCell(
-                              Text(money(numberOf(day, 'discount_amount'))),
+                              Text(
+                                '${money(numberOf(day, 'discount_amount'))} / ${numberOf(day, 'discount_pct')}%',
+                              ),
+                            ),
+                            DataCell(
+                              Text(
+                                numberOf(day, 'items_sold_count').toString(),
+                              ),
                             ),
                             DataCell(
                               Text(
@@ -704,11 +719,15 @@ class StoresMapScreen extends ConsumerStatefulWidget {
 
 class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
   final _plu = TextEditingController();
+  final _mapSearch = TextEditingController();
+  final _mapController = MapController();
   List<Json> _stores = [];
   List<Json> _transfers = [];
+  List<Json> _sourceProducts = [];
   Json? _selected;
   String? _sourceStoreId;
   int _tab = 0;
+  String _mapFilter = 'ALL';
   bool _loading = false;
 
   @override
@@ -719,11 +738,14 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
       'store_id',
     );
     _loadStores();
+    _loadSourceProducts();
   }
 
   @override
   void dispose() {
     _plu.dispose();
+    _mapSearch.dispose();
+    _mapController.dispose();
     super.dispose();
   }
 
@@ -772,7 +794,26 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
       _sourceStoreId = value;
       _selected = null;
     });
-    await _loadStores();
+    await Future.wait([_loadStores(), _loadSourceProducts()]);
+  }
+
+  Future<void> _loadSourceProducts() async {
+    final sourceId = _sourceStoreId;
+    if (sourceId == null || sourceId.isEmpty) {
+      if (mounted) setState(() => _sourceProducts = []);
+      return;
+    }
+    try {
+      final response = await ref
+          .read(apiClientProvider)
+          .dio
+          .get<List<dynamic>>('/api/stores/$sourceId/inventory');
+      if (mounted && sourceId == _sourceStoreId) {
+        setState(() => _sourceProducts = asJsonList(response.data));
+      }
+    } on DioException catch (error) {
+      if (mounted) _operationNotice(context, apiError(error));
+    }
   }
 
   Future<void> _createTransfer(Json destination) async {
@@ -828,6 +869,61 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
     }
   }
 
+  Future<void> _editMapStore(Json store) async {
+    final name = TextEditingController(text: textOf(store, 'store_name'));
+    final address = TextEditingController(text: textOf(store, 'address'));
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Sửa cửa hàng'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: name,
+              decoration: const InputDecoration(labelText: 'Tên cửa hàng'),
+            ),
+            TextField(
+              controller: address,
+              decoration: const InputDecoration(labelText: 'Địa chỉ'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Lưu'),
+          ),
+        ],
+      ),
+    );
+    if (saved == true && mounted) {
+      try {
+        await ref
+            .read(apiClientProvider)
+            .dio
+            .patch<Json>(
+              '/api/stores/${textOf(store, 'id')}',
+              data: {
+                'store_name': name.text.trim(),
+                'address': address.text.trim(),
+              },
+            );
+        if (mounted) setState(() => _selected = null);
+        await _loadStores();
+        if (mounted) _operationNotice(context, 'Đã cập nhật cửa hàng.');
+      } on DioException catch (error) {
+        if (mounted) _operationNotice(context, apiError(error));
+      }
+    }
+    name.dispose();
+    address.dispose();
+  }
+
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.all(20),
@@ -880,50 +976,56 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
     ),
   );
 
-  Widget _mapView() => Column(
-    children: [
-      Row(
+  Widget _mapView() => LayoutBuilder(
+    builder: (context, constraints) {
+      final compact = constraints.maxWidth < 850;
+      final query = normalizeVietnamese(_mapSearch.text.trim());
+      final visible =
+          _stores.where((store) {
+            final searchable = normalizeVietnamese(
+              '${textOf(store, 'store_code')} ${textOf(store, 'store_name')} ${textOf(store, 'address')}',
+            );
+            if (query.isNotEmpty && !searchable.contains(query)) return false;
+            if (_mapFilter == 'LOW' && store['is_alert_red'] != true) {
+              return false;
+            }
+            if (_mapFilter == 'DC' && store['is_warehouse'] != true) {
+              return false;
+            }
+            if (_mapFilter == 'NEAR' &&
+                (store['plu_short'] != true ||
+                    store['distance_km'] == null ||
+                    store['is_warehouse'] == true ||
+                    textOf(store, 'id') == _sourceStoreId)) {
+              return false;
+            }
+            return true;
+          }).toList()..sort(
+            (a, b) => numberOf(
+              a,
+              'distance_km',
+              double.infinity,
+            ).compareTo(numberOf(b, 'distance_km', double.infinity)),
+          );
+      return Stack(
         children: [
-          Expanded(
-            child: TextField(
-              controller: _plu,
-              onSubmitted: (_) => _loadStores(),
-              decoration: InputDecoration(
-                labelText: 'Tìm PLU thiếu hàng (tùy chọn)',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: IconButton(
-                  onPressed: _loadStores,
-                  icon: const Icon(Icons.search),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          if (_loading)
-            const SizedBox(
-              width: 28,
-              height: 28,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-        ],
-      ),
-      const SizedBox(height: 8),
-      Expanded(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final map = FlutterMap(
+          Positioned.fill(
+            child: FlutterMap(
+              mapController: _mapController,
               options: const MapOptions(
                 initialCenter: _mapCenter,
                 initialZoom: 13,
               ),
               children: [
                 TileLayer(
-                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  urlTemplate:
+                      'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+                  subdomains: const ['a', 'b', 'c', 'd'],
                   userAgentPackageName: 'com.maxidi.smartstore',
                 ),
                 MarkerLayer(
                   markers: [
-                    for (final store in _stores)
+                    for (final store in visible)
                       if (store['latitude'] != null &&
                           store['longitude'] != null)
                         Marker(
@@ -931,21 +1033,62 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
                             numberOf(store, 'latitude'),
                             numberOf(store, 'longitude'),
                           ),
-                          width: 48,
+                          width: 76,
                           height: 48,
                           child: Tooltip(
                             message:
                                 '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
                             child: GestureDetector(
-                              onTap: () => setState(() => _selected = store),
-                              child: Icon(
-                                store['is_alert_red'] == true
-                                    ? Icons.location_on
-                                    : Icons.store,
-                                color: store['is_alert_red'] == true
-                                    ? Colors.red.shade700
-                                    : const Color(0xff0f2942),
-                                size: 38,
+                              onTap: () {
+                                setState(() => _selected = store);
+                                if (compact) {
+                                  showModalBottomSheet<void>(
+                                    context: context,
+                                    isScrollControlled: true,
+                                    builder: (context) => SafeArea(
+                                      child: SizedBox(
+                                        height:
+                                            MediaQuery.sizeOf(context).height *
+                                            .55,
+                                        child: _storeDetails(store),
+                                      ),
+                                    ),
+                                  );
+                                }
+                              },
+                              child: Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        textOf(_selected ?? {}, 'id') ==
+                                            textOf(store, 'id')
+                                        ? const Color(0xffdb2777)
+                                        : store['is_warehouse'] == true
+                                        ? const Color(0xff0f2942)
+                                        : store['is_alert_red'] == true
+                                        ? const Color(0xffb91c1c)
+                                        : const Color(0xff0284c7),
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color: Colors.white,
+                                      width: 2,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    store['is_warehouse'] == true
+                                        ? 'DC'
+                                        : textOf(store, 'store_code'),
+                                    maxLines: 1,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -953,34 +1096,170 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
                   ],
                 ),
               ],
-            );
-            final selectedPanel = _selected == null
-                ? const Card(
-                    child: ListTile(
-                      title: Text('Chọn điểm trên bản đồ để xem tồn thiếu.'),
-                    ),
-                  )
-                : _storeDetails(_selected!);
-            if (constraints.maxWidth < 850) {
-              return Column(
-                children: [
-                  Expanded(child: map),
-                  const SizedBox(height: 8),
-                  SizedBox(height: 180, child: selectedPanel),
-                ],
-              );
-            }
-            return Row(
+            ),
+          ),
+          Positioned(
+            top: 8,
+            left: 8,
+            right: compact ? 8 : null,
+            width: compact ? null : 380,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(flex: 7, child: map),
-                const SizedBox(width: 12),
-                Expanded(flex: 3, child: selectedPanel),
+                Material(
+                  elevation: 3,
+                  borderRadius: BorderRadius.circular(24),
+                  child: TextField(
+                    controller: _mapSearch,
+                    onChanged: (_) => setState(() {}),
+                    decoration: const InputDecoration(
+                      hintText: 'Tìm mã, tên hoặc địa chỉ cửa hàng',
+                      prefixIcon: Icon(Icons.search),
+                      border: InputBorder.none,
+                      contentPadding: EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  height: 48,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    children: [
+                      for (final option in const <(String, String)>[
+                        ('ALL', 'Tất cả'),
+                        ('LOW', 'Báo đỏ sắp hết'),
+                        ('DC', 'Kho DC'),
+                        ('NEAR', 'Gần nhất nhận chuyển hàng'),
+                      ])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text(option.$2),
+                            selected: _mapFilter == option.$1,
+                            onSelected: (_) =>
+                                setState(() => _mapFilter = option.$1),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Material(
+                  elevation: 2,
+                  borderRadius: BorderRadius.circular(12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: MaxidiSmartSearchBar(
+                          controller: _plu,
+                          items: _sourceProducts,
+                          hintText: 'Chọn sản phẩm cần điều chuyển',
+                          showDetailedSearch: false,
+                          onSelected: (product) {
+                            _plu.text = textOf(product, 'plu');
+                            setState(() => _mapFilter = 'NEAR');
+                            _loadStores();
+                          },
+                          onSubmitted: (_) => _loadStores(),
+                        ),
+                      ),
+                      if (_mapFilter == 'NEAR') _nearbyButton(visible),
+                      if (_loading)
+                        const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        IconButton(
+                          onPressed: _loadStores,
+                          icon: const Icon(Icons.search),
+                        ),
+                    ],
+                  ),
+                ),
               ],
-            );
-          },
+            ),
+          ),
+          if (!compact && _selected != null)
+            Positioned(
+              left: 8,
+              top: _mapFilter == 'NEAR' ? 210 : 165,
+              bottom: 8,
+              width: 380,
+              child: _storeDetails(_selected!),
+            ),
+          Positioned(
+            bottom: 12,
+            right: 12,
+            child: Card(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Phóng to',
+                    onPressed: () => _mapController.move(
+                      _mapController.camera.center,
+                      _mapController.camera.zoom + 1,
+                    ),
+                    icon: const Icon(Icons.add),
+                  ),
+                  IconButton(
+                    tooltip: 'Thu nhỏ',
+                    onPressed: () => _mapController.move(
+                      _mapController.camera.center,
+                      _mapController.camera.zoom - 1,
+                    ),
+                    icon: const Icon(Icons.remove),
+                  ),
+                  IconButton(
+                    tooltip: 'Về Thủ Dầu Một',
+                    onPressed: () => _mapController.move(_mapCenter, 13),
+                    icon: const Icon(Icons.my_location),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  Widget _nearbyButton(List<Json> visible) => FilledButton.tonalIcon(
+    onPressed: () => showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * .6,
+          child: visible.isEmpty
+              ? const Center(
+                  child: Text('Không có cửa hàng thiếu hàng gần đây.'),
+                )
+              : ListView(
+                  children: [
+                    for (final store in visible)
+                      ListTile(
+                        title: Text(
+                          '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
+                        ),
+                        subtitle: Text(
+                          '${numberOf(store, 'distance_km').toStringAsFixed(2)} km · Tồn ${numberOf(store, 'plu_stock_qty')}',
+                        ),
+                        trailing: const Icon(Icons.swap_horiz),
+                        onTap: () {
+                          Navigator.pop(context);
+                          setState(() => _selected = store);
+                          _createTransfer(store);
+                        },
+                      ),
+                  ],
+                ),
         ),
       ),
-    ],
+    ),
+    icon: const Icon(Icons.near_me_outlined),
+    label: Text('Cửa hàng gần nhất (${visible.length})'),
   );
 
   Widget _storeDetails(Json store) {
@@ -1002,6 +1281,10 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
             Text(
               'Thiếu ${numberOf(store, 'low_stock_count').toInt()} mã hàng${store['distance_km'] == null ? '' : ' · ${numberOf(store, 'distance_km').toStringAsFixed(2)} km'}',
             ),
+            if (store['latest_sales'] != null)
+              Text(
+                'Doanh thu ròng ${formatDateVn(textOf(store, 'latest_sales_date'))}: ${money(numberOf(store, 'latest_sales'))}',
+              ),
             const Divider(),
             Expanded(
               child: shortages.isEmpty
@@ -1028,6 +1311,12 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
                 onPressed: () => _createTransfer(store),
                 icon: const Icon(Icons.swap_horiz),
                 label: const Text('Tạo điều chuyển đến đây'),
+              ),
+            if (ref.watch(authControllerProvider).role == 'ADMIN')
+              TextButton.icon(
+                onPressed: () => _editMapStore(store),
+                icon: const Icon(Icons.edit_outlined),
+                label: const Text('Sửa cửa hàng'),
               ),
           ],
         ),
@@ -1557,7 +1846,13 @@ class RetailPriceScreen extends ConsumerStatefulWidget {
 class _RetailPriceScreenState extends ConsumerState<RetailPriceScreen> {
   final _search = TextEditingController();
   final Map<String, TextEditingController> _prices = {};
+  final Map<String, TextEditingController> _barcodes = {};
   List<Json> _products = [];
+  String _priceFilter = 'all';
+  String _dispo = '';
+  String? _selectedProductId;
+  final Set<String> _saving = {};
+  bool _loading = false;
 
   @override
   void initState() {
@@ -1571,114 +1866,240 @@ class _RetailPriceScreenState extends ConsumerState<RetailPriceScreen> {
     for (final controller in _prices.values) {
       controller.dispose();
     }
+    for (final controller in _barcodes.values) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
   Future<void> _load() async {
+    setState(() => _loading = true);
     try {
       final response = await ref
           .read(apiClientProvider)
           .dio
-          .get<List<dynamic>>(
-            '/api/admin/products',
-            queryParameters: {
-              if (_search.text.trim().isNotEmpty) 'search': _search.text.trim(),
-            },
-          );
+          .get<List<dynamic>>('/api/admin/products');
       final rows = asJsonList(response.data);
       if (mounted) {
-        setState(
-          () => _products = rows
-              .where(
-                (row) =>
-                    row['selling_price'] == null ||
-                    numberOf(row, 'selling_price') <= 0,
-              )
-              .toList(),
-        );
+        setState(() => _products = rows);
       }
     } on DioException catch (error) {
       if (mounted) _operationNotice(context, apiError(error));
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _save(Json product) async {
     final plu = textOf(product, 'plu');
-    final price = double.tryParse(_prices[plu]?.text ?? '');
-    if (price == null || price <= 0) {
+    final id = textOf(product, 'id');
+    final priceText = _prices[id]?.text.trim() ?? '';
+    final barcode = _barcodes[id]?.text.trim() ?? '';
+    final price = double.tryParse(priceText);
+    if (priceText.isNotEmpty && (price == null || price <= 0)) {
       _operationNotice(context, 'Nhập giá bán lớn hơn 0.');
       return;
     }
+    if (price == null && barcode.isEmpty) {
+      _operationNotice(context, 'Nhập giá bán hoặc mã vạch.');
+      return;
+    }
+    setState(() => _saving.add(id));
     try {
-      await ref
+      final data = <String, dynamic>{};
+      if (price != null) data['selling_price'] = price;
+      if (barcode.isNotEmpty) data['barcode'] = barcode;
+      final response = await ref
           .read(apiClientProvider)
           .dio
-          .patch<Json>(
-            '/api/admin/products/$plu/price',
-            data: {'selling_price': price},
-          );
-      _prices.remove(plu)?.dispose();
+          .patch<Json>('/api/admin/products/$id/retail', data: data);
       if (!mounted) return;
-      _operationNotice(context, 'Đã cập nhật giá bán cho $plu.');
-      await _load();
+      setState(() {
+        final index = _products.indexWhere((row) => textOf(row, 'id') == id);
+        if (index >= 0) {
+          _products[index] = {..._products[index], ...asJson(response.data)};
+        }
+      });
+      _operationNotice(context, 'Đã cập nhật sản phẩm $plu.');
     } on DioException catch (error) {
       if (mounted) _operationNotice(context, apiError(error));
+    } finally {
+      if (mounted) setState(() => _saving.remove(id));
     }
   }
 
   @override
-  Widget build(BuildContext context) => ListView(
-    padding: const EdgeInsets.all(20),
-    children: [
-      const PageHeading(
-        title: 'Cập nhật giá bán',
-        subtitle: 'Chỉ hiển thị sản phẩm chưa có giá bán lẻ.',
-      ),
-      TextField(
-        controller: _search,
-        onSubmitted: (_) => _load(),
-        decoration: InputDecoration(
-          labelText: 'Tìm PLU hoặc tên',
-          prefixIcon: const Icon(Icons.search),
-          suffixIcon: IconButton(
-            onPressed: _load,
-            icon: const Icon(Icons.search),
+  Widget build(BuildContext context) {
+    final query = normalizeVietnamese(_search.text.trim());
+    final dispos =
+        _products
+            .map((row) => textOf(row, 'dispo_code'))
+            .where((code) => code.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
+    final rows = _products.where((row) {
+      final priced = numberOf(row, 'selling_price') > 0;
+      if (_priceFilter == 'priced' && !priced) return false;
+      if (_priceFilter == 'unpriced' && priced) return false;
+      if (_dispo.isNotEmpty && textOf(row, 'dispo_code') != _dispo) {
+        return false;
+      }
+      if (_selectedProductId != null) {
+        return textOf(row, 'id') == _selectedProductId;
+      }
+      return query.isEmpty ||
+          normalizeVietnamese(
+            '${textOf(row, 'plu')} ${textOf(row, 'name')} ${textOf(row, 'barcode')}',
+          ).contains(query);
+    }).toList();
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const PageHeading(
+            title: 'Cập nhật giá bán',
+            subtitle: 'Tra cứu và cập nhật giá bán hoặc mã vạch sản phẩm.',
           ),
-        ),
-      ),
-      const SizedBox(height: 10),
-      for (final product in _products)
-        Card(
-          child: ListTile(
-            title: Text(
-              '${textOf(product, 'plu')} · ${textOf(product, 'name')}',
-            ),
-            subtitle: Text(
-              'Giá hiện tại: chưa khai báo · ${textOf(product, 'uom')}',
-            ),
-            trailing: SizedBox(
-              width: 250,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _prices.putIfAbsent(
-                        textOf(product, 'plu'),
-                        () => TextEditingController(),
-                      ),
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(hintText: 'Giá (₫)'),
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: () => _save(product),
-                    icon: const Icon(Icons.save_outlined),
-                  ),
+          MaxidiSmartSearchBar(
+            controller: _search,
+            items: _products,
+            onChanged: (_) => setState(() => _selectedProductId = null),
+            onSelected: (product) =>
+                setState(() => _selectedProductId = textOf(product, 'id')),
+          ),
+          Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              for (final filter in [
+                ('all', 'Tất cả'),
+                ('unpriced', 'Chưa có giá'),
+                ('priced', 'Đã có giá'),
+              ])
+                ChoiceChip(
+                  label: Text(filter.$2),
+                  selected: _priceFilter == filter.$1,
+                  onSelected: (_) => setState(() => _priceFilter = filter.$1),
+                ),
+              DropdownButton<String>(
+                value: _dispo,
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('Mọi Dispo')),
+                  for (final code in dispos)
+                    DropdownMenuItem(value: code, child: Text('Dispo $code')),
                 ],
+                onChanged: (value) => setState(() => _dispo = value ?? ''),
+              ),
+              Text('${rows.length} sản phẩm'),
+            ],
+          ),
+          if (_loading) const LinearProgressIndicator(),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: math.max(constraints.maxWidth, 850),
+                  child: Column(
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            SizedBox(width: 90, child: Text('PLU')),
+                            Expanded(child: Text('Sản phẩm')),
+                            SizedBox(width: 90, child: Text('Dispo')),
+                            SizedBox(width: 140, child: Text('Giá bán')),
+                            SizedBox(width: 180, child: Text('Mã vạch')),
+                            SizedBox(width: 48),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: rows.length,
+                          itemBuilder: (context, index) {
+                            final product = rows[index];
+                            final id = textOf(product, 'id');
+                            final priceController = _prices.putIfAbsent(
+                              id,
+                              () => TextEditingController(
+                                text: numberOf(product, 'selling_price') > 0
+                                    ? numberOf(
+                                        product,
+                                        'selling_price',
+                                      ).toStringAsFixed(0)
+                                    : '',
+                              ),
+                            );
+                            final barcodeController = _barcodes.putIfAbsent(
+                              id,
+                              () => TextEditingController(
+                                text: textOf(product, 'barcode'),
+                              ),
+                            );
+                            return SizedBox(
+                              height: 58,
+                              child: Row(
+                                children: [
+                                  SizedBox(
+                                    width: 90,
+                                    child: Text(textOf(product, 'plu')),
+                                  ),
+                                  Expanded(
+                                    child: Text(
+                                      textOf(product, 'name'),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  SizedBox(
+                                    width: 90,
+                                    child: Text(textOf(product, 'dispo_code')),
+                                  ),
+                                  SizedBox(
+                                    width: 140,
+                                    child: TextField(
+                                      controller: priceController,
+                                      keyboardType: TextInputType.number,
+                                      decoration: const InputDecoration(
+                                        hintText: 'Giá (₫)',
+                                        isDense: true,
+                                      ),
+                                    ),
+                                  ),
+                                  SizedBox(
+                                    width: 180,
+                                    child: TextField(
+                                      controller: barcodeController,
+                                      decoration: const InputDecoration(
+                                        hintText: 'Mã vạch',
+                                        isDense: true,
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Lưu',
+                                    onPressed: _saving.contains(id)
+                                        ? null
+                                        : () => _save(product),
+                                    icon: const Icon(Icons.save_outlined),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
-        ),
-    ],
-  );
+        ],
+      ),
+    );
+  }
 }

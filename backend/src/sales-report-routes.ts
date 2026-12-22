@@ -7,6 +7,7 @@ import { inTransaction } from "./db";
 import { requireAuth } from "./auth";
 import { HttpError } from "./errors";
 import { dateSchema, parse, uuidSchema } from "./validation";
+import { calculateRevenue, lockOpenStoreDay } from "./pos-services";
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -18,6 +19,9 @@ type DailyMetric = {
   total_sales: string;
   write_off_amount: string;
   discount_amount: string;
+  voucher_total: string;
+  gross_sales: string;
+  net_revenue: string;
   cash_total: string;
   qr_total: string;
   customer_count: number;
@@ -29,7 +33,7 @@ type DailyMetric = {
   avg_basket_value: string;
 };
 
-const DAILY_METRICS_SQL = `
+const dailyMetricsSql = (fillDates: boolean) => `
   WITH registers AS (
     SELECT register_date AS day, store_id,
            SUM(total_sales) AS total_sales,
@@ -37,36 +41,52 @@ const DAILY_METRICS_SQL = `
            SUM(qr_pay_total) AS qr_total,
            SUM(discount_total) AS discount_total,
            SUM(write_off_total) AS write_off_total,
+           SUM(voucher_total) AS voucher_total,
            SUM(customer_count)::INT AS customer_count,
-           SUM(items_sold_count)::NUMERIC(14,3) AS items_sold_count
-    FROM store_cash_registers
-    WHERE register_date BETWEEN $1::DATE AND $2::DATE
-      AND ($3::UUID IS NULL OR store_id = $3::UUID)
+           SUM(items_sold_count)::NUMERIC(14,3) AS items_sold_count,
+           BOOL_OR(is_imported) AS imported
+    FROM (
+      SELECT reg.*,
+             COALESCE(reg.remarks = 'Imported daily report', FALSE) AS is_imported,
+             BOOL_OR(COALESCE(reg.remarks = 'Imported daily report', FALSE))
+               OVER (PARTITION BY reg.register_date, reg.store_id) AS has_import
+      FROM store_cash_registers AS reg
+      WHERE reg.register_date BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
+        AND ($3::UUID IS NULL OR reg.store_id = $3::UUID)
+    ) AS selected_registers
+    WHERE NOT has_import OR is_imported
     GROUP BY register_date, store_id
   ),
   pos_sales AS (
-    SELECT (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
+    SELECT (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
            tx.store_id,
-           SUM(tx.total_amount) AS total_sales,
-           SUM(CASE WHEN tx.payment_method = 'CASH' THEN tx.total_amount ELSE 0 END) AS cash_total,
-           SUM(CASE WHEN tx.payment_method = 'VIETQR' THEN tx.total_amount ELSE 0 END) AS qr_total,
-           SUM(tx.discount_amount) AS discount_total,
+           SUM(tx.total_amount - COALESCE(refunds.amount, 0)) AS total_sales,
+           SUM(CASE WHEN tx.payment_method = 'CASH' THEN tx.total_amount - COALESCE(refunds.amount, 0) ELSE 0 END) AS cash_total,
+           SUM(CASE WHEN tx.payment_method = 'VIETQR' THEN tx.total_amount - COALESCE(refunds.amount, 0) ELSE 0 END) AS qr_total,
+           SUM(tx.discount_amount - COALESCE(refunds.discount, 0)) AS discount_total,
            COUNT(DISTINCT tx.tx_number)::INT AS customer_count
     FROM pos_transactions AS tx
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN tx.refund_rounding_version = 0 THEN COALESCE(SUM(item.refunded_amount), 0)
+                  ELSE COALESCE(ROUND(SUM(item.refunded_amount) * tx.total_amount /
+                                      NULLIF(SUM(item.line_total), 0), 2), 0) END AS amount,
+             SUM(item.refunded_discount_amount) AS discount
+      FROM pos_transaction_items AS item WHERE item.transaction_id = tx.id
+    ) AS refunds ON TRUE
     WHERE tx.payment_status IN ('PAID', 'REFUNDED')
-      AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+      AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
       AND ($3::UUID IS NULL OR tx.store_id = $3::UUID)
-    GROUP BY (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
+    GROUP BY (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
   ),
   pos_items AS (
-    SELECT (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
+    SELECT (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE AS day,
            tx.store_id, COALESCE(SUM(item.qty - item.refunded_qty), 0)::NUMERIC(14,3) AS items_sold_count
     FROM pos_transactions AS tx
     JOIN pos_transaction_items AS item ON item.transaction_id = tx.id
     WHERE tx.payment_status IN ('PAID', 'REFUNDED')
-      AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+      AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
       AND ($3::UUID IS NULL OR tx.store_id = $3::UUID)
-    GROUP BY (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
+    GROUP BY (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, tx.store_id
   ),
   pos AS (
     SELECT sales.*, COALESCE(items.items_sold_count, 0)::INT AS items_sold_count
@@ -81,7 +101,7 @@ const DAILY_METRICS_SQL = `
            SUM(CASE WHEN sales.payment_method = 'VIETQR' THEN sales.total_amount ELSE 0 END) AS qr_total,
            COUNT(DISTINCT sales.order_code)::INT AS customer_count
     FROM sales_orders AS sales
-    WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+    WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
       AND ($3::UUID IS NULL OR sales.store_id = $3::UUID)
     GROUP BY (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, sales.store_id
   ),
@@ -90,7 +110,7 @@ const DAILY_METRICS_SQL = `
            sales.store_id, COALESCE(SUM(item.qty_sold), 0)::NUMERIC(14,3) AS items_sold_count
     FROM sales_orders AS sales
     JOIN sales_order_items AS item ON item.order_id = sales.id
-    WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN $1::DATE AND $2::DATE
+    WHERE (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
       AND ($3::UUID IS NULL OR sales.store_id = $3::UUID)
     GROUP BY (sales.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE, sales.store_id
   ),
@@ -102,48 +122,55 @@ const DAILY_METRICS_SQL = `
   issues AS (
     SELECT issue.issue_date AS day, issue.store_id, SUM(issue.total_amount) AS total_amount
     FROM goods_issues AS issue
-    WHERE issue.status = 'POSTED' AND issue.issue_date BETWEEN $1::DATE AND $2::DATE
+    WHERE issue.status = 'POSTED' AND issue.issue_date BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
       AND ($3::UUID IS NULL OR issue.store_id = $3::UUID)
     GROUP BY issue.issue_date, issue.store_id
   ),
   combined AS (
-    SELECT COALESCE(reg.day, pos.day, legacy.day) AS day,
-           COALESCE(reg.store_id, pos.store_id, legacy.store_id) AS store_id,
-           CASE WHEN reg.total_sales IS NOT NULL THEN reg.total_sales
+    SELECT COALESCE(reg.day, pos.day, legacy.day, issues.day) AS day,
+           COALESCE(reg.store_id, pos.store_id, legacy.store_id, issues.store_id) AS store_id,
+           CASE WHEN reg.imported THEN reg.total_sales
+                WHEN reg.total_sales IS NOT NULL THEN reg.total_sales + COALESCE(legacy.total_sales, 0)
                 ELSE COALESCE(pos.total_sales, 0) + COALESCE(legacy.total_sales, 0) END AS total_sales,
-           CASE WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.cash_total, 0)
+           CASE WHEN reg.imported THEN COALESCE(reg.cash_total, 0)
+                WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.cash_total, 0) + COALESCE(legacy.cash_total, 0)
                 ELSE COALESCE(pos.cash_total, 0) + COALESCE(legacy.cash_total, 0) END AS cash_total,
-           CASE WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.qr_total, 0)
+           CASE WHEN reg.imported THEN COALESCE(reg.qr_total, 0)
+                WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.qr_total, 0) + COALESCE(legacy.qr_total, 0)
                 ELSE COALESCE(pos.qr_total, 0) + COALESCE(legacy.qr_total, 0) END AS qr_total,
            CASE WHEN reg.total_sales IS NOT NULL THEN reg.discount_total
                 ELSE COALESCE(pos.discount_total, 0) END AS discount_total,
-           CASE WHEN reg.total_sales IS NOT NULL THEN reg.customer_count
+           COALESCE(reg.voucher_total, 0) AS voucher_total,
+           CASE WHEN reg.imported THEN reg.customer_count
+                WHEN reg.total_sales IS NOT NULL THEN reg.customer_count + COALESCE(legacy.customer_count, 0)
                 ELSE COALESCE(pos.customer_count, 0) + COALESCE(legacy.customer_count, 0) END AS customer_count,
-           CASE WHEN reg.total_sales IS NOT NULL THEN reg.items_sold_count
+           CASE WHEN reg.imported THEN reg.items_sold_count
+                WHEN reg.total_sales IS NOT NULL THEN reg.items_sold_count + COALESCE(legacy.items_sold_count, 0)
                 ELSE COALESCE(pos.items_sold_count, 0) + COALESCE(legacy.items_sold_count, 0) END AS items_sold_count,
            COALESCE(issues.total_amount, NULLIF(reg.write_off_total, 0), 0) AS write_off_amount
     FROM registers AS reg
     FULL JOIN pos ON pos.day = reg.day AND pos.store_id = reg.store_id
     FULL JOIN legacy ON legacy.day = COALESCE(reg.day, pos.day)
                     AND legacy.store_id = COALESCE(reg.store_id, pos.store_id)
-    LEFT JOIN issues ON issues.day = COALESCE(reg.day, pos.day, legacy.day)
+    FULL JOIN issues ON issues.day = COALESCE(reg.day, pos.day, legacy.day)
                     AND issues.store_id = COALESCE(reg.store_id, pos.store_id, legacy.store_id)
   ),
   date_rows AS (
-    SELECT generate_series($1::DATE, $2::DATE, INTERVAL '1 day')::DATE AS day
+    ${fillDates ? "SELECT generate_series($1::DATE, $2::DATE, INTERVAL '1 day')::DATE AS day" : "SELECT DISTINCT day FROM combined"}
   )
   SELECT dates.day::TEXT AS date,
          COALESCE(SUM(data.total_sales), 0)::NUMERIC(14,2)::TEXT AS total_sales,
          COALESCE(SUM(data.write_off_amount), 0)::NUMERIC(14,2)::TEXT AS write_off_amount,
          COALESCE(SUM(data.discount_total), 0)::NUMERIC(14,2)::TEXT AS discount_amount,
+         COALESCE(SUM(data.voucher_total), 0)::NUMERIC(14,2)::TEXT AS voucher_total,
          COALESCE(SUM(data.cash_total), 0)::NUMERIC(14,2)::TEXT AS cash_total,
          COALESCE(SUM(data.qr_total), 0)::NUMERIC(14,2)::TEXT AS qr_total,
          COALESCE(SUM(data.customer_count), 0)::INT AS customer_count,
          COALESCE(SUM(data.items_sold_count), 0)::NUMERIC(14,3)::TEXT AS items_sold_count,
-         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
-              ELSE ROUND(COALESCE(SUM(data.write_off_amount), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS write_off_pct,
-         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
-              ELSE ROUND(COALESCE(SUM(data.discount_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS discount_pct,
+         CASE WHEN COALESCE(SUM(data.total_sales + data.discount_total + data.voucher_total), 0) = 0 THEN 0
+              ELSE ROUND(COALESCE(SUM(data.write_off_amount), 0) * 100 / SUM(data.total_sales + data.discount_total + data.voucher_total), 2) END::TEXT AS write_off_pct,
+         CASE WHEN COALESCE(SUM(data.total_sales + data.discount_total + data.voucher_total), 0) = 0 THEN 0
+              ELSE ROUND(COALESCE(SUM(data.discount_total), 0) * 100 / SUM(data.total_sales + data.discount_total + data.voucher_total), 2) END::TEXT AS discount_pct,
          CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
               ELSE ROUND(COALESCE(SUM(data.cash_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS cash_pct,
          CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
@@ -335,11 +362,39 @@ async function workbookRows(buffer: Buffer, extension: string): Promise<unknown[
 }
 
 async function getDailyMetrics(database: Database, from: string, to: string, storeId: string | null) {
-  const result = await database.query<DailyMetric>(DAILY_METRICS_SQL, [from, to, storeId]);
-  return result.rows;
+  const result = await database.query<DailyMetric>(dailyMetricsSql(true), [from, to, storeId]);
+  return result.rows.map((row) => {
+    const amounts = calculateRevenue(
+      Number(row.total_sales),
+      Number(row.discount_amount),
+      Number(row.voucher_total ?? 0),
+      Number(row.write_off_amount),
+    );
+    return {
+      ...row,
+      gross_sales: amounts.grossSales.toFixed(2),
+      net_revenue: amounts.netRevenue.toFixed(2),
+    };
+  });
 }
 
-function total(rows: DailyMetric[], field: "total_sales" | "write_off_amount" | "discount_amount" | "cash_total" | "qr_total" | "customer_count" | "items_sold_count") {
+export async function getRevenueMetrics(
+  database: Database, from: string | null, to: string | null, storeId: string | null,
+) {
+  const result = await database.query<DailyMetric>(dailyMetricsSql(false), [from, to, storeId]);
+  const summary = result.rows.reduce((acc, row) => {
+    acc.totalRevenue += Number(row.total_sales) + Number(row.voucher_total ?? 0) - Number(row.write_off_amount);
+    acc.orderCount += Number(row.customer_count);
+    return acc;
+  }, { totalRevenue: 0, orderCount: 0 });
+  return {
+    total_revenue: summary.totalRevenue.toFixed(2),
+    order_count: summary.orderCount,
+    average_order_value: (summary.orderCount ? summary.totalRevenue / summary.orderCount : 0).toFixed(2),
+  };
+}
+
+function total(rows: DailyMetric[], field: "total_sales" | "write_off_amount" | "discount_amount" | "cash_total" | "qr_total" | "customer_count" | "items_sold_count" | "gross_sales" | "net_revenue") {
   return rows.reduce((sum, row) => sum + Number(row[field] ?? 0), 0);
 }
 
@@ -375,6 +430,10 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
       last_week_write_off_amount: Number(previous.write_off_amount),
       discount_amount: Number(current.discount_amount),
       last_week_discount_amount: Number(previous.discount_amount),
+      gross_sales: Number(current.gross_sales),
+      net_revenue: Number(current.net_revenue),
+      write_off_pct: Number(current.write_off_pct),
+      discount_pct: Number(current.discount_pct),
       customer_count: current.customer_count,
       last_week_customer_count: previous.customer_count,
       items_sold_count: current.items_sold_count,
@@ -403,18 +462,18 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
     `WITH sold AS (
        SELECT tx.store_id, item.product_id,
               SUM(item.qty - item.refunded_qty) FILTER (
-                WHERE (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE
-                  AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+                WHERE (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE
+                  AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
               ) AS current_qty,
               SUM(item.qty - item.refunded_qty) FILTER (
-                WHERE (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
-                  AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE
+                WHERE (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+                  AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE
               ) AS last_qty
        FROM pos_transactions AS tx
        JOIN pos_transaction_items AS item ON item.transaction_id = tx.id
        WHERE tx.payment_status IN ('PAID', 'REFUNDED')
-         AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
-         AND (tx.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
+         AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE - 7
+         AND (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE < $1::DATE + 7
          AND ($2::UUID IS NULL OR tx.store_id = $2::UUID)
        GROUP BY tx.store_id, item.product_id
        UNION ALL
@@ -475,6 +534,8 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
     week_end: dateOffset(weekStart, 6),
     current_week: {
       total_sales: total(current, "total_sales"),
+      gross_sales: total(current, "gross_sales"),
+      net_revenue: total(current, "net_revenue"),
       write_off_amount: total(current, "write_off_amount"),
       discount_amount: total(current, "discount_amount"),
       customer_count: total(current, "customer_count"),
@@ -482,6 +543,8 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
     },
     last_week: {
       total_sales: total(previous, "total_sales"),
+      gross_sales: total(previous, "gross_sales"),
+      net_revenue: total(previous, "net_revenue"),
       write_off_amount: total(previous, "write_off_amount"),
       discount_amount: total(previous, "discount_amount"),
       customer_count: total(previous, "customer_count"),
@@ -548,6 +611,19 @@ export function createSalesReportRouter(database: Database) {
     if (!existingStore.rowCount) throw new HttpError(404, "Active store not found", "NOT_FOUND");
     await inTransaction(database, async (client) => {
       for (const row of rows) {
+        await lockOpenStoreDay(client, storeId, new Date(`${row.registerDate}T00:00:00+07:00`), true);
+        const existingSales = await client.query(
+          `SELECT 1 FROM sales_orders
+           WHERE store_id = $1 AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = $2::DATE
+           UNION ALL
+           SELECT 1 FROM pos_transactions
+           WHERE store_id = $1 AND (COALESCE(paid_at, created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = $2::DATE
+           LIMIT 1`,
+          [storeId, row.registerDate],
+        );
+        if (existingSales.rows.length) {
+          throw new HttpError(409, `Ngày ${row.registerDate} đã có giao dịch; không thể nhập đè báo cáo`, "REPORT_CONFLICT");
+        }
         await client.query(
           `INSERT INTO store_cash_registers
              (register_date, store_id, pos_terminal, doc_no, starting_drawer, total_sales,
@@ -565,6 +641,7 @@ export function createSalesReportRouter(database: Database) {
              items_sold_count = COALESCE($8, store_cash_registers.items_sold_count),
              net_cash_receipt = COALESCE($9, store_cash_registers.net_cash_receipt),
              qr_pay_total = COALESCE($10, store_cash_registers.qr_pay_total),
+             remarks = 'Imported daily report',
              status = 'Closed', closed_by = EXCLUDED.closed_by,
              closed_at = COALESCE(store_cash_registers.closed_at, NOW()),
              updated_at = NOW()`,

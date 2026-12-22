@@ -20,6 +20,20 @@ export interface PosSaleLine {
   lineTotal: number;
 }
 
+export function calculateRevenue(
+  salesAfterDiscountAndRefunds: number,
+  discountTotal: number,
+  voucherTotal: number,
+  writeOffTotal: number,
+) {
+  const cents = (value: number) => Math.round(value * 100);
+  const grossCents = cents(salesAfterDiscountAndRefunds) + cents(discountTotal) + cents(voucherTotal);
+  return {
+    grossSales: grossCents / 100,
+    netRevenue: (grossCents - cents(discountTotal) - cents(writeOffTotal)) / 100,
+  };
+}
+
 export function calculatePosAmounts(subtotal: number, discountAmount: number, cash: boolean) {
   const cents = (value: number) => Math.round(value * 100);
   const subtotalCents = cents(subtotal);
@@ -43,18 +57,38 @@ export function calculatePosAmounts(subtotal: number, discountAmount: number, ca
   };
 }
 
+export function calculateRefundPayment(
+  paidAmount: number,
+  originalLineTotal: number,
+  previouslyRefunded: number,
+  currentRefund: number,
+) {
+  const baseCents = Math.round(originalLineTotal * 100);
+  if (baseCents === 0) return 0;
+  const paidCents = Math.round(paidAmount * 100);
+  const previousCents = Math.round(previouslyRefunded * 100);
+  const currentCents = Math.round(currentRefund * 100);
+  const allocated = (cents: number) => Math.round(paidCents * cents / baseCents);
+  return (allocated(previousCents + currentCents) - allocated(previousCents)) / 100;
+}
+
 export function splitDiscount(lines: Array<{ gross: number }>, discountAmount: number) {
   const discountCents = Math.round(discountAmount * 100);
   const grossCents = lines.map((line) => Math.round(line.gross * 100));
   const totalCents = grossCents.reduce((sum, amount) => sum + amount, 0);
-  let allocated = 0;
-  return grossCents.map((amount, index) => {
-    const discount = index === grossCents.length - 1
-      ? discountCents - allocated
-      : totalCents === 0 ? 0 : Math.round(discountCents * amount / totalCents);
-    allocated += discount;
-    return discount / 100;
+  if (totalCents === 0) return grossCents.map(() => 0);
+  const allocations = grossCents.map((amount, index) => {
+    const exact = discountCents * amount / totalCents;
+    return { index, cents: Math.floor(exact), remainder: exact - Math.floor(exact) };
   });
+  let remaining = discountCents - allocations.reduce((sum, allocation) => sum + allocation.cents, 0);
+  const ranked = [...allocations].sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+  for (const allocation of ranked) {
+    if (remaining === 0) break;
+    allocation.cents++;
+    remaining--;
+  }
+  return allocations.map((allocation) => allocation.cents / 100);
 }
 
 export async function openDailyRegister(
@@ -65,6 +99,7 @@ export async function openDailyRegister(
   startingDrawer = 0,
 ) {
   return inTransaction(database, async (client) => {
+    await lockOpenStoreDay(client, storeId);
     const result = await client.query(
       `INSERT INTO store_cash_registers
          (register_date, store_id, pos_terminal, starting_drawer, opened_by)
@@ -83,6 +118,24 @@ export async function openDailyRegister(
     );
     return existing.rows[0];
   });
+}
+
+export async function lockOpenStoreDay(client: DbClient, storeId: string, date?: Date, allowImported = false) {
+  const store = await client.query("SELECT id FROM stores WHERE id = $1 FOR UPDATE", [storeId]);
+  if (!store.rows[0]) throw new HttpError(404, "Không tìm thấy cửa hàng", "NOT_FOUND");
+  const closed = await client.query(
+    `SELECT 1 FROM store_day_closures
+     WHERE store_id = $1 AND register_date = COALESCE(($2::TIMESTAMPTZ AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE,
+                                                        (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE)
+     UNION ALL
+     SELECT 1 FROM store_cash_registers
+     WHERE NOT $3::BOOLEAN AND store_id = $1 AND remarks = 'Imported daily report' AND status = 'Closed'
+       AND register_date = COALESCE(($2::TIMESTAMPTZ AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE,
+                                    (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE)
+     LIMIT 1`,
+    [storeId, date ?? null, allowImported],
+  );
+  if (closed.rows[0]) throw new HttpError(409, "Ca đã chốt; không thể thay đổi giao dịch", "REGISTER_CLOSED");
 }
 
 export async function lockPosInventory(
@@ -159,14 +212,17 @@ export async function recordPosPayment(
      ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING`,
     [input.storeId, input.posTerminal, input.startingDrawer, input.userId],
   );
-  const register = await client.query(
-    `SELECT id FROM store_cash_registers
+  const register = await client.query<{ id: string; status: string }>(
+    `SELECT id, status FROM store_cash_registers
      WHERE store_id = $1 AND register_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
        AND pos_terminal = $2
      FOR UPDATE`,
     [input.storeId, input.posTerminal],
   );
   if (!register.rows[0]) throw new Error("Daily cash register was not created");
+  if (register.rows[0].status === "Closed") {
+    throw new HttpError(409, "Ca đã chốt; không thể ghi nhận thanh toán", "REGISTER_CLOSED");
+  }
   await client.query(
     `UPDATE store_cash_registers
      SET total_sales = COALESCE(total_sales, 0) + $2,

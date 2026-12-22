@@ -212,7 +212,7 @@ class _AdminRevenueScreenState extends ConsumerState<AdminRevenueScreen> {
               childAspectRatio: 2.7,
               children: [
                 MetricCard(
-                  label: 'Tổng doanh thu',
+                  label: 'Doanh thu ròng',
                   value: money(totalRevenue),
                   icon: Icons.payments_outlined,
                   tint: const Color(0xffe7edf4),
@@ -1527,6 +1527,7 @@ class _AdminOrderList extends ConsumerStatefulWidget {
 class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
   late Future<List<Json>> _orders;
   final Set<String> _updating = {};
+  String _status = '';
 
   @override
   void initState() {
@@ -1546,22 +1547,51 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
 
   Future<void> _updateStatus(Json order, String status) async {
     final id = textOf(order, 'id');
+    String? reason;
+    if (status == 'REJECTED') {
+      final controller = TextEditingController();
+      reason = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Lý do từ chối'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 2000,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Đóng'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (controller.text.trim().isNotEmpty) {
+                  Navigator.pop(context, controller.text.trim());
+                }
+              },
+              child: const Text('Từ chối'),
+            ),
+          ],
+        ),
+      );
+      controller.dispose();
+      if (reason == null || !mounted) return;
+    }
     setState(() => _updating.add(id));
     try {
+      final data = <String, dynamic>{'status': status};
+      if (reason != null) data['reason'] = reason;
       await ref
           .read(apiClientProvider)
           .dio
-          .patch<Json>(
-            '/api/admin/warehouse-orders/$id/status',
-            data: {'status': status},
-          );
+          .patch<Json>('/api/admin/warehouse-orders/$id/status', data: data);
       if (mounted) {
-        _adminNotice(
-          context,
-          status == 'APPROVED'
-              ? 'Đã duyệt đơn hàng.'
-              : 'Đã xuất kho, đơn đang IN_TRANSIT.',
-        );
+        _adminNotice(context, switch (status) {
+          'APPROVED' => 'Đã duyệt đơn hàng.',
+          'REJECTED' => 'Đã từ chối đơn hàng.',
+          _ => 'Đã xuất kho, đơn đang giao.',
+        });
         _reload();
       }
     } on DioException catch (error) {
@@ -1584,7 +1614,37 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
       return ListView(
         padding: const EdgeInsets.all(18),
         children: [
-          for (final order in snapshot.data!)
+          DropdownButton<String>(
+            value: _status,
+            items: [
+              const DropdownMenuItem(
+                value: '',
+                child: Text('Tất cả trạng thái'),
+              ),
+              for (final status in [
+                'PENDING',
+                'APPROVED',
+                'IN_TRANSIT',
+                'RECEIVED_OK',
+                'REJECTED',
+                'CANCELLED',
+              ])
+                DropdownMenuItem(
+                  value: status,
+                  child: Text(warehouseStatusVn(status)),
+                ),
+            ],
+            onChanged: (value) => setState(() => _status = value ?? ''),
+          ),
+          for (final order in snapshot.data!.where(
+            (row) =>
+                _status.isEmpty ||
+                textOf(row, 'status') == _status ||
+                (_status == 'IN_TRANSIT' &&
+                    textOf(row, 'status') == 'SENT_TO_WH') ||
+                (_status == 'RECEIVED_OK' &&
+                    textOf(row, 'status') == 'RECEIVED_ISSUE'),
+          ))
             Card(
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1599,7 +1659,9 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                       subtitle: Text(
                         '${numberOf(order, 'item_count').toInt()} dòng · Người tạo ${textOf(order, 'created_by_username')} · Ngày giao ${formatDateVn(textOf(order, 'expected_delivery_date'))}',
                       ),
-                      trailing: Chip(label: Text(textOf(order, 'status'))),
+                      trailing: Chip(
+                        label: Text(warehouseStatusVn(textOf(order, 'status'))),
+                      ),
                     ),
                     if (textOf(order, 'status') == 'PENDING' ||
                         textOf(order, 'status') == 'APPROVED')
@@ -1607,20 +1669,33 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                         alignment: Alignment.centerRight,
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                          child: FilledButton(
-                            onPressed: _updating.contains(textOf(order, 'id'))
-                                ? null
-                                : () => _updateStatus(
-                                    order,
-                                    textOf(order, 'status') == 'PENDING'
-                                        ? 'APPROVED'
-                                        : 'IN_TRANSIT',
-                                  ),
-                            child: Text(
-                              textOf(order, 'status') == 'PENDING'
-                                  ? 'Duyệt đơn'
-                                  : 'Xuất kho (IN_TRANSIT)',
-                            ),
+                          child: Wrap(
+                            spacing: 8,
+                            children: [
+                              TextButton(
+                                onPressed:
+                                    _updating.contains(textOf(order, 'id'))
+                                    ? null
+                                    : () => _updateStatus(order, 'REJECTED'),
+                                child: const Text('Từ chối'),
+                              ),
+                              FilledButton(
+                                onPressed:
+                                    _updating.contains(textOf(order, 'id'))
+                                    ? null
+                                    : () => _updateStatus(
+                                        order,
+                                        textOf(order, 'status') == 'PENDING'
+                                            ? 'APPROVED'
+                                            : 'IN_TRANSIT',
+                                      ),
+                                child: Text(
+                                  textOf(order, 'status') == 'PENDING'
+                                      ? 'Duyệt đơn'
+                                      : 'Xuất kho (IN_TRANSIT)',
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),

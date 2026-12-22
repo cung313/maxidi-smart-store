@@ -4,16 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/api_client.dart';
-import '../core/auth_controller.dart' show authControllerProvider;
 import '../core/format.dart';
 import '../core/widgets.dart';
-
-String _dateToday() {
-  final now = DateTime.now();
-  return '${now.year.toString().padLeft(4, '0')}-'
-      '${now.month.toString().padLeft(2, '0')}-'
-      '${now.day.toString().padLeft(2, '0')}';
-}
 
 class StoreCashRegisterScreen extends ConsumerStatefulWidget {
   const StoreCashRegisterScreen({super.key});
@@ -25,16 +17,12 @@ class StoreCashRegisterScreen extends ConsumerStatefulWidget {
 
 class _StoreCashRegisterScreenState
     extends ConsumerState<StoreCashRegisterScreen> {
-  final _starting = TextEditingController();
   final _ending = TextEditingController();
-  final _voucher = TextEditingController();
+  final _voucher = TextEditingController(text: '0');
   final _remarks = TextEditingController();
-  Json? _revenue;
-  List<Json> _sales = [];
-  String? _salesError;
-  String? _revenueError;
-  bool _loading = false;
-  bool _breakdownValid = false;
+  Json? _summary;
+  String? _error;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -44,7 +32,6 @@ class _StoreCashRegisterScreenState
 
   @override
   void dispose() {
-    _starting.dispose();
     _ending.dispose();
     _voucher.dispose();
     _remarks.dispose();
@@ -52,407 +39,222 @@ class _StoreCashRegisterScreenState
   }
 
   Future<void> _reload() async {
-    if (_loading) return;
     setState(() {
-      _loading = true;
-      _revenue = null;
-      _sales = [];
-      _breakdownValid = false;
-      _revenueError = null;
-      _salesError = null;
+      _busy = true;
+      _error = null;
     });
     final api = ref.read(apiClientProvider).dio;
-    final date = _dateToday();
     try {
-      final response = await api.get<Json>(
-        '/api/ms/revenue',
-        queryParameters: {'from': date, 'to': date},
-      );
-      _revenue = asJson(response.data);
-      _revenueError = null;
-    } on DioException catch (error) {
-      _revenue = null;
-      _revenueError = apiError(error);
-    }
-
-    try {
-      final response = await api.get<List<dynamic>>(
-        '/api/ms/sales',
-        queryParameters: {'from': date, 'to': date},
-      );
-      _sales = asJsonList(response.data);
-      final validRows = _sales.every((sale) {
-        final method = textOf(sale, 'payment_method');
-        final amount = sale['total_amount'];
-        return (method == 'CASH' || method == 'VIETQR') &&
-            (amount is num ||
-                double.tryParse(amount?.toString() ?? '') != null);
+      try {
+        await api.post<Json>('/api/pos/registers/today/open');
+      } on DioException catch (error) {
+        if (error.response?.data is! Map ||
+            (error.response!.data as Map)['code'] != 'REGISTER_CLOSED') {
+          rethrow;
+        }
+      }
+      final response = await api.get<Json>('/api/pos/registers/today');
+      final summary = asJson(response.data);
+      if (!mounted) return;
+      setState(() {
+        _summary = summary;
+        _voucher.text = numberOf(summary, 'voucher_total').toStringAsFixed(0);
+        if (summary['ending_drawer_counted'] != null) {
+          _ending.text = numberOf(
+            summary,
+            'ending_drawer_counted',
+          ).toStringAsFixed(0);
+        }
       });
-      final salesTotal = _sales.fold<double>(
-        0,
-        (total, sale) => total + numberOf(sale, 'total_amount'),
-      );
-      final revenue = _revenue ?? <String, dynamic>{};
-      _breakdownValid =
-          _revenue != null &&
-          validRows &&
-          _sales.length == numberOf(revenue, 'order_count').toInt() &&
-          (salesTotal - numberOf(revenue, 'total_revenue')).abs() < 1;
-      _salesError = null;
     } on DioException catch (error) {
-      _sales = [];
-      _breakdownValid = false;
-      _salesError = apiError(error);
+      if (mounted) setState(() => _error = apiError(error));
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-    if (mounted) setState(() => _loading = false);
   }
 
-  double? _amount(TextEditingController controller) {
-    if (controller.text.trim().isEmpty) return null;
-    return double.tryParse(controller.text.trim());
-  }
-
-  double get _cash => _sales
-      .where((sale) => textOf(sale, 'payment_method') == 'CASH')
-      .fold(0, (total, sale) => total + numberOf(sale, 'total_amount'));
-
-  double get _qr => _sales
-      .where((sale) => textOf(sale, 'payment_method') == 'VIETQR')
-      .fold(0, (total, sale) => total + numberOf(sale, 'total_amount'));
-
-  double? get _netCash {
-    final start = _amount(_starting);
-    final end = _amount(_ending);
-    if (start == null || end == null) return null;
-    return end - start;
-  }
-
-  double? get _totalCollected {
-    final net = _netCash;
-    final voucher = _amount(_voucher) ?? 0;
-    if (net == null || !_breakdownValid || _salesError != null) return null;
-    return net + _qr + voucher;
-  }
-
-  double? get _variance {
-    final total = _totalCollected;
-    if (total == null || _revenue == null) return null;
-    return total - numberOf(_revenue!, 'total_revenue');
-  }
-
-  Future<void> _preview() async {
-    final auth = ref.read(authControllerProvider);
-    final storeCode = auth.user?['store_code']?.toString();
-    final storeName = auth.user?['store_name']?.toString();
-    final variance = _variance;
-    final receipt = [
-      'MAXIDI · PHIẾU KẾT CA',
-      'Cửa hàng: ${storeCode?.isNotEmpty == true ? storeCode : 'Không có trong hồ sơ'}'
-          ' · ${storeName?.isNotEmpty == true ? storeName : 'Không có trong hồ sơ'}',
-      'Ngày: ${formatDateVn(_dateToday())}',
-      'Tiền đầu ca: ${_amount(_starting) == null ? '—' : money(_amount(_starting)!)}',
-      'Tiền kiểm két cuối ca: ${_amount(_ending) == null ? '—' : money(_amount(_ending)!)}',
-      'Tiền mặt thu ròng: ${_netCash == null ? '—' : money(_netCash!)}',
-      'Tiền mặt POS (CASH): ${_breakdownValid ? money(_cash) : 'Không khả dụng'}',
-      'VietQR: ${_breakdownValid ? money(_qr) : 'Không khả dụng'}',
-      'Voucher: ${money(_amount(_voucher) ?? 0)}',
-      'Tổng thực thu: ${_totalCollected == null ? 'Không khả dụng' : money(_totalCollected!)}',
-      'Doanh thu POS: ${_revenue == null ? 'Không khả dụng' : money(numberOf(_revenue!, 'total_revenue'))}',
-      'Số hóa đơn: ${_revenue == null ? 'Không khả dụng' : numberOf(_revenue!, 'order_count').toInt()}',
-      'Chênh lệch két: ${variance == null ? 'Không khả dụng' : money(variance)}',
-      if (_remarks.text.trim().isNotEmpty) 'Ghi chú: ${_remarks.text.trim()}',
-    ].join('\n');
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Phiếu kết ca'),
-        content: SizedBox(width: 440, child: SelectableText(receipt)),
-        actions: [
-          TextButton.icon(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: receipt));
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Đã sao chép phiếu kết ca.')),
-                );
-              }
+  Future<void> _close() async {
+    final counted = double.tryParse(_ending.text);
+    final voucher = double.tryParse(_voucher.text);
+    if (counted == null || counted < 0 || voucher == null || voucher < 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Nhập tiền đếm và voucher hợp lệ.')),
+      );
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(apiClientProvider)
+          .dio
+          .post<Json>(
+            '/api/pos/registers/today/close',
+            data: {
+              'ending_drawer_counted': counted,
+              'voucher_total': voucher,
+              if (_remarks.text.trim().isNotEmpty)
+                'remarks': _remarks.text.trim(),
             },
-            icon: const Icon(Icons.copy_outlined),
-            label: const Text('Sao chép'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Đóng'),
-          ),
-        ],
-      ),
-    );
+          );
+      if (mounted) await _reload();
+    } on DioException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(apiError(error))));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final auth = ref.watch(authControllerProvider);
-    final storeCode = auth.user?['store_code']?.toString();
-    final storeName = auth.user?['store_name']?.toString();
+    final summary = _summary ?? <String, dynamic>{};
+    final closed = textOf(summary, 'status') == 'Closed';
+    final cash = numberOf(summary, 'cash_sales_net');
+    final qr = numberOf(summary, 'vietqr_sales_net');
+    final discount = numberOf(summary, 'discount_total');
+    final writeOff = numberOf(summary, 'write_off_total');
+    final voucher = double.tryParse(_voucher.text) ?? 0;
+    final gross = numberOf(summary, 'total_sales') + discount + voucher;
+    final net = gross - discount - writeOff;
+    final expected = numberOf(summary, 'expected_ending_cash');
+    final counted = double.tryParse(_ending.text);
+    final variance = counted == null ? null : counted - expected;
+    final varianceLabel = variance == null
+        ? 'Nhập tiền đếm cuối ca'
+        : variance == 0
+        ? 'Khớp 0 ₫'
+        : variance < 0
+        ? 'Thiếu ${money(variance)}'
+        : 'Dư +${money(variance)}';
+    final varianceColor = variance == null
+        ? const Color(0xff475569)
+        : variance == 0
+        ? const Color(0xff15803d)
+        : variance < 0
+        ? const Color(0xffb91c1c)
+        : const Color(0xffc2410c);
+
     return ListView(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.all(20),
       children: [
         PageHeading(
-          title: 'Kết ca & đối soát doanh thu',
-          subtitle: 'Đối chiếu két cửa hàng với doanh thu POS trong ngày.',
+          title: 'Kết ca & đối soát',
+          subtitle: 'Doanh thu và tiền két trong ngày của cửa hàng.',
           trailing: IconButton(
-            tooltip: 'Tải lại dữ liệu',
-            onPressed: _loading ? null : _reload,
+            tooltip: 'Tải lại',
+            onPressed: _busy ? null : _reload,
             icon: const Icon(Icons.refresh),
           ),
         ),
-        sectionCard(
-          child: Wrap(
-            spacing: 28,
-            runSpacing: 12,
-            children: [
-              _ReadOnlyValue(
-                label: 'Store Code',
-                value: storeCode?.isNotEmpty == true
-                    ? storeCode!
-                    : 'Không có trong hồ sơ tài khoản',
-              ),
-              _ReadOnlyValue(
-                label: 'Store Name',
-                value: storeName?.isNotEmpty == true
-                    ? storeName!
-                    : 'Không có trong hồ sơ tài khoản',
-              ),
-              _ReadOnlyValue(
-                label: 'Ngày kết ca',
-                value: formatDateVn(_dateToday()),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        if (_revenueError != null)
-          _DataWarning(
-            message: 'Không tải được doanh thu POS: $_revenueError',
-            onRetry: _reload,
+        if (_busy) const LinearProgressIndicator(),
+        if (_error != null)
+          ListTile(
+            title: Text(_error!),
+            trailing: TextButton(
+              onPressed: _reload,
+              child: const Text('Thử lại'),
+            ),
           )
-        else
+        else if (_summary != null) ...[
           sectionCard(
-            child: Wrap(
-              spacing: 28,
-              runSpacing: 12,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _ReadOnlyValue(
-                  label: 'Doanh thu POS hệ thống',
-                  value: _revenue == null
-                      ? 'Đang tải…'
-                      : money(numberOf(_revenue!, 'total_revenue')),
+                Text(
+                  'Quỹ đầu ca: ${money(numberOf(summary, 'starting_drawer'))}',
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-                _ReadOnlyValue(
-                  label: 'Tiền mặt CASH',
-                  value: _salesError != null || !_breakdownValid
-                      ? 'Không khả dụng'
-                      : money(_cash),
+                const SizedBox(height: 4),
+                const Text(
+                  'PHYSICAL_POS: 1.500.000 ₫ mỗi máy theo cấu hình. '
+                  'MOBILE_SIM: không gắn quỹ két.',
                 ),
-                _ReadOnlyValue(
-                  label: 'Thanh toán VIETQR',
-                  value: _salesError != null || !_breakdownValid
-                      ? 'Không khả dụng'
-                      : money(_qr),
-                ),
-                _ReadOnlyValue(
-                  label: 'Số hóa đơn',
-                  value: _revenue == null
-                      ? '—'
-                      : numberOf(_revenue!, 'order_count').toInt().toString(),
-                ),
+                Text(closed ? 'Trạng thái: Đã chốt' : 'Trạng thái: Đang mở'),
               ],
             ),
           ),
-        if (_salesError != null || !_breakdownValid)
-          Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: _DataWarning(
-              message:
-                  _salesError ??
-                  'Dữ liệu sales thiếu trường thanh toán hoặc không khớp tổng '
-                      'doanh thu và số hóa đơn; không thể đối chiếu CASH/VIETQR.',
+          const SizedBox(height: 12),
+          sectionCard(
+            child: Column(
+              children: [
+                _line('1. Tiền mặt sau hoàn', money(cash)),
+                _line('VietQR sau hoàn', money(qr)),
+                _line(
+                  'Số hóa đơn',
+                  numberOf(summary, 'bill_count').toInt().toString(),
+                ),
+                _line('2. Doanh thu gộp', money(gross)),
+                _line('Giảm giá', money(discount)),
+                _line('Chi phí Write Off', money(writeOff)),
+                _line('Doanh thu ròng', money(net), bold: true),
+              ],
             ),
           ),
-        const SizedBox(height: 18),
-        Text('Thông tin két', style: Theme.of(context).textTheme.titleLarge),
-        const SizedBox(height: 10),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth > 720
-                ? (constraints.maxWidth - 16) / 2
-                : constraints.maxWidth;
-            return Wrap(
-              spacing: 16,
-              runSpacing: 14,
-              children: [
-                SizedBox(
-                  width: width,
-                  child: _moneyInput(
-                    controller: _starting,
-                    label: 'Tiền đầu ca (Starting Drawer)',
-                  ),
-                ),
-                SizedBox(
-                  width: width,
-                  child: _moneyInput(
-                    controller: _ending,
-                    label: 'Tiền kiểm két cuối ca (Ending Drawer)',
-                  ),
-                ),
-                SizedBox(
-                  width: width,
-                  child: _moneyInput(controller: _voucher, label: 'Voucher'),
-                ),
-                SizedBox(
-                  width: width,
-                  child: TextField(
-                    controller: _remarks,
-                    maxLines: 2,
-                    decoration: const InputDecoration(
-                      labelText: 'Ghi chú (Remarks)',
-                    ),
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 18),
-        sectionCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Đối soát', style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 14),
-              _SummaryLine(
-                label: 'Tiền mặt thu ròng · Ending − Starting',
-                value: _netCash == null
-                    ? 'Nhập số tiền đầu và cuối ca'
-                    : money(_netCash!),
-              ),
-              _SummaryLine(
-                label: 'Tổng thực thu · Net Cash + QR Pay + Voucher',
-                value: _totalCollected == null
-                    ? 'Không khả dụng nếu thiếu payment breakdown'
-                    : money(_totalCollected!),
-              ),
-              _SummaryLine(
-                label: 'Chênh lệch két · Total − POS',
-                value: _variance == null ? 'Không khả dụng' : money(_variance!),
-                color: _variance == null
-                    ? null
-                    : _variance!.abs() < 1
-                    ? const Color(0xff16804a)
-                    : const Color(0xffb42318),
-              ),
-            ],
+          const SizedBox(height: 12),
+          TextField(
+            controller: _voucher,
+            enabled: !closed && !_busy,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(labelText: 'Voucher (₫)'),
           ),
-        ),
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FilledButton.icon(
-            onPressed: _preview,
-            icon: const Icon(Icons.receipt_long_outlined),
-            label: const Text('Xem trước Phiếu Kết Ca'),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _ending,
+            enabled: !closed && !_busy,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: '3. Tiền mặt đếm cuối ca (₫)',
+            ),
           ),
-        ),
-        if (_loading)
-          const Padding(
-            padding: EdgeInsets.only(top: 12),
-            child: LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          _line('Két dự kiến · đầu ca + tiền mặt ròng', money(expected)),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Chip(
+              label: Text(
+                varianceLabel,
+                style: TextStyle(color: varianceColor),
+              ),
+              backgroundColor: varianceColor.withValues(alpha: .1),
+              side: BorderSide.none,
+            ),
           ),
+          TextField(
+            controller: _remarks,
+            enabled: !closed && !_busy,
+            decoration: const InputDecoration(labelText: 'Ghi chú'),
+          ),
+          const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: closed || _busy ? null : _close,
+              icon: const Icon(Icons.lock_outline),
+              label: Text(closed ? 'Đã chốt kết ca' : '4. Chốt kết ca'),
+            ),
+          ),
+        ],
       ],
     );
   }
 
-  Widget _moneyInput({
-    required TextEditingController controller,
-    required String label,
-  }) => TextField(
-    controller: controller,
-    onChanged: (_) => setState(() {}),
-    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-    inputFormatters: [
-      FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,2}')),
-    ],
-    decoration: InputDecoration(labelText: label),
-  );
-}
-
-class _ReadOnlyValue extends StatelessWidget {
-  const _ReadOnlyValue({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 240,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label, style: Theme.of(context).textTheme.bodySmall),
-        const SizedBox(height: 4),
-        Text(value, style: const TextStyle(fontWeight: FontWeight.w700)),
-      ],
-    ),
-  );
-}
-
-class _SummaryLine extends StatelessWidget {
-  const _SummaryLine({required this.label, required this.value, this.color});
-
-  final String label;
-  final String value;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 7),
+  Widget _line(String label, String value, {bool bold = false}) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 5),
     child: Row(
       children: [
         Expanded(child: Text(label)),
         const SizedBox(width: 12),
-        Flexible(
-          child: Text(
-            value,
-            textAlign: TextAlign.end,
-            style: TextStyle(fontWeight: FontWeight.w700, color: color),
-          ),
+        Text(
+          value,
+          style: TextStyle(fontWeight: bold ? FontWeight.w700 : null),
         ),
-      ],
-    ),
-  );
-}
-
-class _DataWarning extends StatelessWidget {
-  const _DataWarning({required this.message, this.onRetry});
-
-  final String message;
-  final VoidCallback? onRetry;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(12),
-    decoration: BoxDecoration(
-      color: const Color(0xfffff7e6),
-      borderRadius: BorderRadius.circular(8),
-      border: Border.all(color: const Color(0xffffd17a)),
-    ),
-    child: Row(
-      children: [
-        const Icon(Icons.info_outline, color: Color(0xff8a5700)),
-        const SizedBox(width: 10),
-        Expanded(child: Text(message)),
-        if (onRetry != null)
-          TextButton(onPressed: onRetry, child: const Text('Thử lại')),
       ],
     ),
   );

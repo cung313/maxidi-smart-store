@@ -476,7 +476,7 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
                     : 1;
                 final cards = [
                   MetricCard(
-                    label: 'Tổng doanh thu',
+                    label: 'Doanh thu ròng',
                     value: money(totalRevenue),
                     icon: Icons.payments_outlined,
                     tint: const Color(0xffe7edf4),
@@ -2729,6 +2729,7 @@ class _WarehouseOrdersTab extends ConsumerStatefulWidget {
 
 class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
   late Future<List<Json>> _orders;
+  String _status = '';
 
   @override
   void initState() {
@@ -2745,6 +2746,49 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
   }
 
   void _reload() => setState(() => _orders = _load());
+
+  Future<void> _cancel(Json order) async {
+    final controller = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Lý do hủy đơn'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 2000,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Đóng'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (controller.text.trim().isNotEmpty) {
+                Navigator.pop(context, controller.text.trim());
+              }
+            },
+            child: const Text('Hủy đơn'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (reason == null || !mounted) return;
+    try {
+      await ref
+          .read(apiClientProvider)
+          .dio
+          .post<Json>(
+            '/api/ms/warehouse-orders/${textOf(order, 'id')}/cancel',
+            data: {'reason': reason},
+          );
+      if (mounted) _reload();
+    } on DioException catch (error) {
+      if (mounted) _notice(context, apiError(error));
+    }
+  }
 
   Future<void> _receive(Json order) async {
     final api = ref.read(apiClientProvider).dio;
@@ -2775,30 +2819,69 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
       if (!snapshot.hasData) {
         return const Center(child: CircularProgressIndicator());
       }
-      final rows = snapshot.data!;
-      if (rows.isEmpty) {
-        return const Center(child: Text('Chưa có đơn hàng từ kho.'));
-      }
+      final rows = snapshot.data!
+          .where(
+            (row) =>
+                _status.isEmpty ||
+                textOf(row, 'status') == _status ||
+                (_status == 'IN_TRANSIT' &&
+                    textOf(row, 'status') == 'SENT_TO_WH') ||
+                (_status == 'RECEIVED_OK' &&
+                    textOf(row, 'status') == 'RECEIVED_ISSUE'),
+          )
+          .toList();
       return ListView(
         padding: const EdgeInsets.all(20),
         children: [
+          DropdownButton<String>(
+            value: _status,
+            items: [
+              const DropdownMenuItem(
+                value: '',
+                child: Text('Tất cả trạng thái'),
+              ),
+              for (final status in [
+                'PENDING',
+                'APPROVED',
+                'IN_TRANSIT',
+                'RECEIVED_OK',
+                'REJECTED',
+                'CANCELLED',
+              ])
+                DropdownMenuItem(
+                  value: status,
+                  child: Text(warehouseStatusVn(status)),
+                ),
+            ],
+            onChanged: (value) => setState(() => _status = value ?? ''),
+          ),
+          if (rows.isEmpty)
+            const ListTile(title: Text('Không có đơn hàng phù hợp.')),
           for (final row in rows)
             Card(
               child: ListTile(
                 leading: const Icon(Icons.local_shipping_outlined),
                 title: Text(
-                  '${textOf(row, 'po_code')} · ${textOf(row, 'status')}',
+                  '${textOf(row, 'po_code')} · ${warehouseStatusVn(textOf(row, 'status'))}',
                 ),
                 subtitle: Text(
                   'Giao dự kiến: ${formatDateVn(textOf(row, 'expected_delivery_date'))} · ${numberOf(row, 'item_count').toInt()} dòng hàng',
                 ),
-                trailing: FilledButton.tonal(
-                  onPressed:
-                      const ['SENT_TO_WH', 'IN_TRANSIT'].contains(row['status'])
-                      ? () => _receive(row)
-                      : null,
-                  child: const Text('Kiểm nhận'),
-                ),
+                trailing: const ['PENDING', 'APPROVED'].contains(row['status'])
+                    ? TextButton(
+                        onPressed: () => _cancel(row),
+                        child: const Text('Hủy đơn'),
+                      )
+                    : FilledButton.tonal(
+                        onPressed:
+                            const [
+                              'SENT_TO_WH',
+                              'IN_TRANSIT',
+                            ].contains(row['status'])
+                            ? () => _receive(row)
+                            : null,
+                        child: const Text('Kiểm nhận'),
+                      ),
               ),
             ),
         ],

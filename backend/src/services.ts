@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database, DbClient } from "./db";
 import { inTransaction } from "./db";
 import { HttpError } from "./errors";
+import { lockOpenStoreDay } from "./pos-services";
 
 export interface SaleLineInput {
   productId: string;
@@ -14,6 +15,7 @@ export async function createSale(
   input: { storeId: string; userId: string; paymentMethod: "CASH" | "VIETQR"; items: SaleLineInput[] },
 ) {
   return inTransaction(database, async (client) => {
+    await lockOpenStoreDay(client, input.storeId);
     const productIds = [...new Set(input.items.map((item) => item.productId))].sort();
     const inventory = await client.query<{
       product_id: string; current_qty: string; selling_price: string;

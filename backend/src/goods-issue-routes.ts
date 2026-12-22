@@ -6,6 +6,7 @@ import { inTransaction } from "./db";
 import { requireStoreRole } from "./auth";
 import { HttpError } from "./errors";
 import { parse, dateSchema, uuidSchema } from "./validation";
+import { lockOpenStoreDay } from "./pos-services";
 
 const issueItemSchema = z.object({
   plu: z.string().trim().min(1).max(20),
@@ -73,10 +74,8 @@ export function createGoodsIssueRouter(database: Database) {
       throw new HttpError(403, "Store accounts may only write off their own inventory", "FORBIDDEN");
     }
     const result = await inTransaction(database, async (client) => {
-      const store = await client.query(
-        "SELECT id FROM stores WHERE id = $1 AND is_active = TRUE FOR UPDATE",
-        [storeId],
-      );
+      await lockOpenStoreDay(client, storeId, body.issue_date ? new Date(`${body.issue_date}T12:00:00+07:00`) : undefined);
+      const store = await client.query("SELECT id FROM stores WHERE id = $1 AND is_active = TRUE", [storeId]);
       if (!store.rowCount) throw new HttpError(404, "Active store not found", "NOT_FOUND");
       const requestedPlus = body.items.map((item) => item.plu).sort();
       const stocks = await client.query<{

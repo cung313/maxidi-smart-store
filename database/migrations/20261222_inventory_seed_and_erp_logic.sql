@@ -4,6 +4,30 @@ BEGIN;
 ALTER TABLE store_shelf_inventory
     DROP CONSTRAINT IF EXISTS store_shelf_inventory_current_qty_check;
 
+ALTER TABLE warehouse_orders
+    ADD COLUMN IF NOT EXISTS status_reason TEXT;
+ALTER TABLE pos_transactions
+    ADD COLUMN IF NOT EXISTS refund_rounding_version SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE pos_transactions
+    ALTER COLUMN refund_rounding_version SET DEFAULT 1;
+ALTER TABLE warehouse_orders
+    DROP CONSTRAINT IF EXISTS warehouse_orders_status_check;
+ALTER TABLE warehouse_orders
+    ADD CONSTRAINT warehouse_orders_status_check CHECK (status IN (
+        'PENDING', 'APPROVED', 'SENT_TO_WH', 'IN_TRANSIT',
+        'RECEIVED_OK', 'RECEIVED_ISSUE', 'REJECTED', 'CANCELLED'
+    ));
+
+CREATE TABLE IF NOT EXISTS store_day_closures (
+    store_id UUID NOT NULL REFERENCES stores(id) ON DELETE RESTRICT,
+    register_date DATE NOT NULL,
+    ending_drawer_counted NUMERIC(14, 2) NOT NULL CHECK (ending_drawer_counted >= 0),
+    remarks TEXT,
+    closed_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    closed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (store_id, register_date)
+);
+
 -- Copy assortment and shelf settings, never another store's physical stock.
 WITH sample_store AS (
     SELECT inventory.store_id

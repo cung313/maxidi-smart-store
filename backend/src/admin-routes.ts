@@ -6,6 +6,7 @@ import { requireAdmin } from "./auth";
 import { hashPassword } from "./auth";
 import { HttpError } from "./errors";
 import { parse, dateSchema, uuidSchema } from "./validation";
+import { getRevenueMetrics } from "./sales-report-routes";
 
 const storeSchema = z.object({
   store_code: z.string().trim().min(1).max(20),
@@ -56,7 +57,11 @@ const shortageUpdateSchema = z.object({
   note: z.string().trim().max(4000).nullable().optional(),
 });
 const warehouseOrderStatusSchema = z.object({
-  status: z.enum(["APPROVED", "IN_TRANSIT"]),
+  status: z.enum(["APPROVED", "IN_TRANSIT", "REJECTED"]),
+  reason: z.string().trim().min(1).max(2000).optional(),
+}).refine((value) => value.status !== "REJECTED" || !!value.reason, {
+  message: "Vui lòng nhập lý do từ chối",
+  path: ["reason"],
 });
 const activeSchema = z.object({ is_active: z.boolean() });
 const productPriceSchema = z.object({
@@ -331,6 +336,49 @@ export function createAdminRouter(database: Database) {
     response.json(result.rows[0]);
   });
 
+  router.patch("/products/:productId/retail", async (request, response) => {
+    const productId = parse(uuidSchema, request.params.productId);
+    const body = parse(z.object({
+      selling_price: z.number().finite().positive().max(1_000_000_000).optional(),
+      barcode: z.string().trim().min(1).max(64).optional(),
+    }).refine((value) => value.selling_price !== undefined || value.barcode !== undefined), request.body);
+    const product = await inTransaction(database, async (client) => {
+      const current = await client.query("SELECT id FROM products WHERE id = $1 FOR UPDATE", [productId]);
+      if (!current.rows[0]) throw new HttpError(404, "Không tìm thấy sản phẩm", "NOT_FOUND");
+      if (body.barcode !== undefined) {
+        const conflict = await client.query(
+          `SELECT 1 FROM product_barcodes WHERE barcode = $1 AND product_id <> $2
+           UNION ALL SELECT 1 FROM products WHERE barcode = $1 AND id <> $2 LIMIT 1`,
+          [body.barcode, productId],
+        );
+        if (conflict.rows[0]) throw new HttpError(409, "Mã vạch đã thuộc sản phẩm khác", "BARCODE_CONFLICT");
+        await client.query("UPDATE product_barcodes SET is_primary = FALSE WHERE product_id = $1", [productId]);
+        const barcode = await client.query(
+          `INSERT INTO product_barcodes (product_id, barcode, is_primary) VALUES ($1, $2, TRUE)
+           ON CONFLICT (barcode) DO UPDATE SET is_primary = TRUE
+           WHERE product_barcodes.product_id = EXCLUDED.product_id
+           RETURNING id`,
+          [productId, body.barcode],
+        );
+        if (!barcode.rows[0]) throw new HttpError(409, "Mã vạch đã thuộc sản phẩm khác", "BARCODE_CONFLICT");
+      }
+      const updated = await client.query(
+        `UPDATE products SET selling_price = COALESCE($2, selling_price),
+                             barcode = COALESCE($3, barcode), updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [productId, body.selling_price ?? null, body.barcode ?? null],
+      );
+      return updated.rows[0];
+    }).catch((error: unknown) => {
+      if (error && typeof error === "object" && "code" in error && error.code === "23505") {
+        console.error("Retail barcode conflict", error);
+        throw new HttpError(409, "Mã vạch đã thuộc sản phẩm khác", "BARCODE_CONFLICT");
+      }
+      throw error;
+    });
+    response.json(product);
+  });
+
   router.post("/products/:productId/barcodes", async (request, response) => {
     const productId = parse(uuidSchema, request.params.productId);
     const body = parse(z.object({
@@ -361,48 +409,55 @@ export function createAdminRouter(database: Database) {
 
   router.get("/revenue", async (request, response) => {
     const { from, to } = filters(request);
-    const result = await database.query(
-      `SELECT COALESCE(SUM(total_amount), 0)::NUMERIC(14,2) AS total_revenue,
-              COUNT(*)::INT AS order_count,
-              COUNT(DISTINCT store_id)::INT AS store_count
-       FROM sales_orders
-       WHERE ($1::DATE IS NULL OR created_at >= $1::DATE)
-         AND ($2::DATE IS NULL OR created_at < $2::DATE + INTERVAL '1 day')`,
-      [from ?? null, to ?? null],
-    );
-    response.json(result.rows[0]);
+    const [summary, stores] = await Promise.all([
+      getRevenueMetrics(database, from ?? null, to ?? null, null),
+      database.query<{ count: number }>("SELECT COUNT(*)::INT AS count FROM stores WHERE is_active = TRUE AND COALESCE(is_warehouse, FALSE) = FALSE"),
+    ]);
+    response.json({ ...summary, store_count: stores.rows[0]?.count ?? 0 });
   });
 
   router.get("/revenue/by-store", async (request, response) => {
     const { from, to } = filters(request);
     const result = await database.query(
       `SELECT store.id AS store_id, store.store_code, store.store_name,
-              account.id AS user_id, account.username, account.full_name,
-              COALESCE(SUM(order_row.total_amount), 0)::NUMERIC(14,2) AS total_revenue,
-              COUNT(order_row.id)::INT AS order_count
+              account.id AS user_id, account.username, account.full_name
        FROM stores AS store
-       LEFT JOIN users AS account ON account.store_id = store.id AND account.role = 'MS'
-       LEFT JOIN sales_orders AS order_row ON order_row.created_by = account.id
-         AND ($1::DATE IS NULL OR order_row.created_at >= $1::DATE)
-         AND ($2::DATE IS NULL OR order_row.created_at < $2::DATE + INTERVAL '1 day')
-       GROUP BY store.id, account.id
-       ORDER BY total_revenue DESC, store.store_code`,
-      [from ?? null, to ?? null],
+       LEFT JOIN LATERAL (
+         SELECT id, username, full_name FROM users
+         WHERE store_id = store.id AND role = 'MS' ORDER BY is_active DESC, id LIMIT 1
+       ) AS account ON TRUE
+       WHERE store.is_active = TRUE AND COALESCE(store.is_warehouse, FALSE) = FALSE
+       ORDER BY store.store_code`,
     );
-    response.json(result.rows);
+    const rows = await Promise.all(result.rows.map(async (store) => ({
+      ...store,
+      ...await getRevenueMetrics(database, from ?? null, to ?? null, store.store_id),
+    })));
+    rows.sort((a, b) => Number(b.total_revenue) - Number(a.total_revenue));
+    response.json(rows);
   });
 
   router.get("/revenue/top-products", async (request, response) => {
     const { from, to } = filters(request);
     const result = await database.query(
       `SELECT product.id AS product_id, product.plu, product.name, product.dispo_code,
-              SUM(item.qty_sold)::NUMERIC(14,2) AS qty_sold,
-              SUM(item.line_total)::NUMERIC(14,2) AS revenue
-       FROM sales_order_items AS item
-       JOIN sales_orders AS order_row ON order_row.id = item.order_id
+              SUM(item.qty)::NUMERIC(14,2) AS qty_sold,
+              SUM(item.amount)::NUMERIC(14,2) AS revenue
+       FROM (
+         SELECT item.product_id, item.qty_sold AS qty, item.line_total AS amount
+         FROM sales_order_items AS item
+         JOIN sales_orders AS sale ON sale.id = item.order_id
+         WHERE ($1::DATE IS NULL OR (sale.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE)
+           AND ($2::DATE IS NULL OR (sale.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE <= $2::DATE)
+         UNION ALL
+         SELECT item.product_id, item.qty - item.refunded_qty, item.line_total - item.refunded_amount
+         FROM pos_transaction_items AS item
+         JOIN pos_transactions AS tx ON tx.id = item.transaction_id
+         WHERE tx.payment_status IN ('PAID', 'REFUNDED')
+           AND ($1::DATE IS NULL OR (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE >= $1::DATE)
+           AND ($2::DATE IS NULL OR (COALESCE(tx.paid_at, tx.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE <= $2::DATE)
+       ) AS item
        JOIN products AS product ON product.id = item.product_id
-       WHERE ($1::DATE IS NULL OR order_row.created_at >= $1::DATE)
-         AND ($2::DATE IS NULL OR order_row.created_at < $2::DATE + INTERVAL '1 day')
        GROUP BY product.id ORDER BY qty_sold DESC LIMIT 50`,
       [from ?? null, to ?? null],
     );
@@ -439,13 +494,15 @@ export function createAdminRouter(database: Database) {
       if (!currentStatus) {
         throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
       }
-      const expectedCurrentStatus = body.status === "APPROVED" ? "PENDING" : "APPROVED";
-      if (currentStatus !== expectedCurrentStatus) {
+      const allowed = body.status === "REJECTED"
+        ? ["PENDING", "APPROVED"].includes(currentStatus)
+        : currentStatus === (body.status === "APPROVED" ? "PENDING" : "APPROVED");
+      if (!allowed) {
         throw new HttpError(409, "Invalid warehouse order status transition", "INVALID_STATUS_TRANSITION");
       }
       const updated = await client.query(
-        "UPDATE warehouse_orders SET status = $2 WHERE id = $1 RETURNING *",
-        [orderId, body.status],
+        "UPDATE warehouse_orders SET status = $2, status_reason = $3 WHERE id = $1 RETURNING *",
+        [orderId, body.status, body.reason ?? null],
       );
       return updated.rows[0];
     });

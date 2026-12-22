@@ -8,6 +8,7 @@ import { HttpError } from "./errors";
 import { createAiShelfAuditRouter } from "./ai-shelf-audit";
 import { calculateForecast, calculateWeightedEan, createSale, receiveWarehouseOrder } from "./services";
 import { dateSchema, parse, uuidSchema } from "./validation";
+import { getRevenueMetrics } from "./sales-report-routes";
 
 const saleSchema = z.object({
   payment_method: z.enum(["CASH", "VIETQR"]),
@@ -184,17 +185,7 @@ export function createMSRouter(database: Database) {
 
   router.get("/revenue", async (request, response) => {
     const { from, to } = parseDateFilters(request);
-    const result = await database.query(
-      `SELECT COALESCE(SUM(total_amount), 0)::NUMERIC(14,2) AS total_revenue,
-              COUNT(*)::INT AS order_count,
-              COALESCE(AVG(total_amount), 0)::NUMERIC(14,2) AS average_order_value
-       FROM sales_orders
-       WHERE store_id = $1
-         AND ($2::DATE IS NULL OR created_at >= $2::DATE)
-         AND ($3::DATE IS NULL OR created_at < $3::DATE + INTERVAL '1 day')`,
-      [request.principal!.storeId, from ?? null, to ?? null],
-    );
-    response.json(result.rows[0]);
+    response.json(await getRevenueMetrics(database, from ?? null, to ?? null, request.principal!.storeId!));
   });
 
   router.get("/shelf", async (request, response) => {
@@ -412,10 +403,14 @@ export function createMSRouter(database: Database) {
   });
 
   router.post("/warehouse-orders", async (request, response) => {
-    const body = parse(warehouseOrderSchema, request.body);
+    const parsed = warehouseOrderSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new HttpError(400, "Đơn kho phải có sản phẩm hợp lệ và số lượng nguyên lớn hơn 0", "VALIDATION_ERROR");
+    }
+    const body = parsed.data;
     const productIds = [...new Set(body.items.map((item) => item.product_id))].sort();
     if (productIds.length !== body.items.length) {
-      throw new HttpError(400, "Duplicate product lines are not allowed", "VALIDATION_ERROR");
+      throw new HttpError(400, "Một sản phẩm không được xuất hiện nhiều lần trong đơn", "VALIDATION_ERROR");
     }
     const order = await inTransaction(database, async (client) => {
       const products = await client.query<{
@@ -431,7 +426,7 @@ export function createMSRouter(database: Database) {
         [productIds],
       );
       if (products.rowCount !== productIds.length) {
-        throw new HttpError(400, "One or more products are unavailable", "INVALID_ORDER");
+        throw new HttpError(400, "Một hoặc nhiều sản phẩm không tồn tại hoặc đã ngừng hoạt động", "INVALID_ORDER");
       }
       const productById = new Map(products.rows.map((product) => [product.id, product]));
       const leadTime = Math.max(...products.rows.map((product) => product.lead_time_days));
@@ -456,6 +451,23 @@ export function createMSRouter(database: Database) {
         );
       }
       return createdOrder;
+    }).catch((error: unknown) => {
+      if (error instanceof HttpError) throw error;
+      if (error && typeof error === "object" && "code" in error && typeof error.code === "string") {
+        const messages: Record<string, [number, string]> = {
+          "23502": [400, "Thiếu thông tin bắt buộc của đơn kho"],
+          "23503": [409, "Sản phẩm hoặc cửa hàng không còn hợp lệ"],
+          "23505": [409, "Đơn kho hoặc sản phẩm trong đơn đã tồn tại"],
+          "23514": [400, "Thông tin đơn kho không thỏa mãn quy định dữ liệu"],
+          "22003": [400, "Số lượng đặt hàng vượt giới hạn cho phép"],
+        };
+        const failure = messages[error.code];
+        if (failure) {
+          console.error("Warehouse order SQL error", error);
+          throw new HttpError(failure[0], failure[1], "INVALID_ORDER");
+        }
+      }
+      throw error;
     });
     response.status(201).json(order);
   });
@@ -490,6 +502,27 @@ export function createMSRouter(database: Database) {
       [orderId],
     );
     response.json({ ...order.rows[0], items: items.rows });
+  });
+
+  router.post("/warehouse-orders/:orderId/cancel", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(z.object({ reason: z.string().trim().min(1).max(2000) }), request.body);
+    const order = await inTransaction(database, async (client) => {
+      const current = await client.query<{ status: string }>(
+        "SELECT status FROM warehouse_orders WHERE id = $1 AND store_id = $2 FOR UPDATE",
+        [orderId, request.principal!.storeId],
+      );
+      if (!current.rows[0]) throw new HttpError(404, "Không tìm thấy đơn kho", "NOT_FOUND");
+      if (!["PENDING", "APPROVED"].includes(current.rows[0].status)) {
+        throw new HttpError(409, "Không thể hủy đơn đã xuất kho hoặc đã xử lý", "INVALID_ORDER_STATE");
+      }
+      const updated = await client.query(
+        "UPDATE warehouse_orders SET status = 'CANCELLED', status_reason = $2 WHERE id = $1 RETURNING *",
+        [orderId, body.reason],
+      );
+      return updated.rows[0];
+    });
+    response.json(order);
   });
 
   router.post("/warehouse-orders/:orderId/receive", async (request, response) => {

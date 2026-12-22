@@ -45,6 +45,8 @@ type StoreMapRow = {
   plu_stock_qty: string;
   plu_min_qty: string;
   plu_short: boolean;
+  latest_sales: string | null;
+  latest_sales_date: string | null;
 };
 
 export function createStoreRouter(database: Database) {
@@ -68,7 +70,7 @@ export function createStoreRouter(database: Database) {
          AND product.is_active = TRUE
          AND ($2::TEXT = '' OR product.plu ILIKE '%' || $2 || '%'
               OR product.name ILIKE '%' || $2 || '%')
-       ORDER BY product.name LIMIT 500`,
+       ORDER BY product.name`,
       [storeId, search],
     );
     response.json(result.rows);
@@ -91,6 +93,7 @@ export function createStoreRouter(database: Database) {
       `SELECT store.id, store.store_code, store.store_name, store.address,
               store.latitude, store.longitude, store.region, store.is_warehouse,
               store.is_active,
+              latest_sales.amount AS latest_sales, latest_sales.register_date AS latest_sales_date,
               COALESCE(shortages.low_stock_count, 0)::INT AS low_stock_count,
               COALESCE(shortages.top_shortage_plus, '[]'::JSON) AS top_shortage_plus,
               chosen.plu AS requested_plu,
@@ -100,6 +103,40 @@ export function createStoreRouter(database: Database) {
                    ELSE target_stock.id IS NULL OR target_stock.current_qty < target_stock.min_qty END
                 AS plu_short
        FROM stores AS store
+       LEFT JOIN LATERAL (
+         SELECT days.register_date,
+                COALESCE(reg.sales, 0) + CASE WHEN reg.imported THEN 0 ELSE COALESCE(legacy.sales, 0) END
+                  - COALESCE(issues.amount, reg.write_off, 0) AS amount
+         FROM (
+           SELECT register_date FROM store_cash_registers WHERE store_id = store.id
+           UNION
+           SELECT (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
+           FROM sales_orders WHERE store_id = store.id
+           UNION
+           SELECT issue_date FROM goods_issues WHERE store_id = store.id AND status = 'POSTED'
+         ) AS days
+         LEFT JOIN LATERAL (
+           SELECT SUM(total_sales + COALESCE(voucher_total, 0)) AS sales,
+                  SUM(write_off_total) AS write_off, BOOL_OR(is_imported) AS imported
+           FROM (
+             SELECT r.*,
+                    COALESCE(r.remarks = 'Imported daily report', FALSE) AS is_imported,
+                    BOOL_OR(COALESCE(r.remarks = 'Imported daily report', FALSE)) OVER () AS has_import
+             FROM store_cash_registers AS r
+             WHERE r.store_id = store.id AND r.register_date = days.register_date
+           ) AS selected WHERE NOT has_import OR is_imported
+         ) AS reg ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT SUM(total_amount) AS sales FROM sales_orders
+           WHERE store_id = store.id
+             AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = days.register_date
+         ) AS legacy ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT SUM(total_amount) AS amount FROM goods_issues
+           WHERE store_id = store.id AND issue_date = days.register_date AND status = 'POSTED'
+         ) AS issues ON TRUE
+         ORDER BY days.register_date DESC LIMIT 1
+       ) AS latest_sales ON TRUE
        LEFT JOIN LATERAL (
          SELECT COUNT(*) FILTER (WHERE stock.current_qty < stock.min_qty)::INT AS low_stock_count,
                 (

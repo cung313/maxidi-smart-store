@@ -34,6 +34,16 @@ String formatDateVn(String value) => _formatVnDate(value, includeTime: false);
 String formatDateTimeVn(String value) =>
     _formatVnDate(value, includeTime: true);
 
+String warehouseStatusVn(String status) => switch (status) {
+  'PENDING' => 'Chờ duyệt',
+  'APPROVED' => 'Đã duyệt',
+  'SENT_TO_WH' || 'IN_TRANSIT' => 'Đang giao',
+  'RECEIVED_OK' || 'RECEIVED_ISSUE' || 'RECEIVED' => 'Đã nhận',
+  'REJECTED' => 'Từ chối',
+  'CANCELLED' => 'Đã hủy',
+  _ => status,
+};
+
 String _formatVnDate(String value, {required bool includeTime}) {
   final trimmed = value.trim();
   if (trimmed.isEmpty) return '';

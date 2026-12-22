@@ -41,4 +41,29 @@ void main() {
     expect(controller.text, isEmpty);
     expect(selected?['plu'], '123');
   });
+
+  testWidgets('Tab selects the closest matching item', (tester) async {
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+    Map<String, dynamic>? selected;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MaxidiSmartSearchBar(
+            controller: controller,
+            items: const [
+              {'plu': '123', 'name': 'Sữa'},
+              {'plu': '456', 'name': 'Bánh'},
+            ],
+            onSelected: (item) => selected = item,
+          ),
+        ),
+      ),
+    );
+    await tester.enterText(find.byType(TextField).first, '123');
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(selected?['plu'], '123');
+  });
 }
