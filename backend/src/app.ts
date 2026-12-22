@@ -14,6 +14,7 @@ import { createSalesReportRouter } from "./sales-report-routes";
 import { createStoreRouter } from "./store-routes";
 import { createTransferRouter } from "./transfer-routes";
 import { createGoodsIssueRouter } from "./goods-issue-routes";
+import { createInventoryCheckRouter } from "./inventory-check-routes";
 
 export function createApp(database: Database) {
   const app = express();
@@ -36,6 +37,7 @@ export function createApp(database: Database) {
   app.use("/api/stores", requireAuth(database), createStoreRouter(database));
   app.use("/api/transfers", requireAuth(database), createTransferRouter(database));
   app.use("/api/goods-issues", requireAuth(database), createGoodsIssueRouter(database));
+  app.use("/api/inventory-checks", createInventoryCheckRouter(database));
   app.use("/api/ms/sales-report", createSalesReportRouter(database));
   app.use("/api/ms", requireAuth(database), createMSRouter(database));
   app.use("/api/cv", createCVRouter(database));

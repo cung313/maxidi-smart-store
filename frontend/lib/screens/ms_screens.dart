@@ -18,6 +18,7 @@ import '../core/report_export.dart';
 import '../core/widgets.dart';
 import '../core/vietqr.dart';
 import '../widgets/shelf_stock_bar.dart';
+import 'warehouse_order_details.dart';
 
 void _notice(BuildContext context, String message) {
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
@@ -1728,7 +1729,6 @@ class ShelfAuditScreen extends ConsumerStatefulWidget {
 class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
   final _picker = ImagePicker();
   final _count = TextEditingController();
-  final _confidence = TextEditingController(text: '0.8');
   final _search = TextEditingController();
   final _note = TextEditingController();
   Uint8List? _imageBytes;
@@ -1752,7 +1752,6 @@ class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
   @override
   void dispose() {
     _count.dispose();
-    _confidence.dispose();
     _search.dispose();
     _note.dispose();
     super.dispose();
@@ -1854,13 +1853,8 @@ class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
 
   Future<void> _submit() async {
     final qty = double.tryParse(_count.text);
-    final confidence = double.tryParse(_confidence.text);
     if (_productId == null || qty == null || qty < 0) {
       _notice(context, 'Chọn sản phẩm và nhập số lượng hợp lệ.');
-      return;
-    }
-    if (confidence == null || confidence < 0 || confidence > 1) {
-      _notice(context, 'Độ tin cậy phải nằm trong khoảng 0 đến 1.');
       return;
     }
     setState(() => _busy = true);
@@ -1873,7 +1867,6 @@ class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
             data: {
               'product_id': _productId,
               'counted_qty': qty,
-              'confidence': confidence,
               'method': _imageDataUri == null ? 'MANUAL' : 'CV_CAMERA',
               if (_imageDataUri != null) 'image_url': _imageDataUri,
               if (_note.text.trim().isNotEmpty)
@@ -1990,18 +1983,6 @@ class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
                     decoration: const InputDecoration(labelText: 'SL xác nhận'),
                   ),
                 ),
-                SizedBox(
-                  width: 210,
-                  child: TextField(
-                    controller: _confidence,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    decoration: const InputDecoration(
-                      labelText: 'Độ tin cậy (0–1)',
-                    ),
-                  ),
-                ),
                 OutlinedButton.icon(
                   onPressed: () => _pickImage(ImageSource.camera),
                   icon: const Icon(Icons.photo_camera_outlined),
@@ -2071,7 +2052,7 @@ class _ShelfAuditScreenState extends ConsumerState<ShelfAuditScreen> {
                       '${textOf(row, 'plu')} · ${textOf(row, 'product_name')}',
                     ),
                     subtitle: Text(
-                      'Đếm: ${numberOf(row, 'counted_qty')} · Tin cậy: ${numberOf(row, 'confidence')} · ${textOf(row, 'method')}',
+                      'Đếm: ${numberOf(row, 'counted_qty')} · ${textOf(row, 'method')}',
                     ),
                     trailing: Text(formatDateTimeVn(textOf(row, 'created_at'))),
                   ),
@@ -2175,6 +2156,10 @@ class _CreateWarehouseOrderDialog extends ConsumerStatefulWidget {
 class _CreateWarehouseOrderDialogState
     extends ConsumerState<_CreateWarehouseOrderDialog> {
   final _search = TextEditingController();
+  final _orderPlu = TextEditingController();
+  final _orderUom = TextEditingController();
+  final _orderQty = TextEditingController();
+  final _orderQtyFocus = FocusNode();
   final Map<String, int> _quantities = {};
   late Future<List<Json>> _products;
   bool _sending = false;
@@ -2188,6 +2173,10 @@ class _CreateWarehouseOrderDialogState
   @override
   void dispose() {
     _search.dispose();
+    _orderPlu.dispose();
+    _orderUom.dispose();
+    _orderQty.dispose();
+    _orderQtyFocus.dispose();
     super.dispose();
   }
 
@@ -2195,7 +2184,10 @@ class _CreateWarehouseOrderDialogState
     final response = await ref
         .read(apiClientProvider)
         .dio
-        .get<List<dynamic>>('/api/ms/products');
+        .get<List<dynamic>>(
+          '/api/ms/products',
+          queryParameters: const {'all': true},
+        );
     return asJsonList(response.data);
   }
 
@@ -2290,16 +2282,6 @@ class _CreateWarehouseOrderDialogState
                   ],
                 ),
                 const SizedBox(height: 12),
-                TextField(
-                  controller: _search,
-                  onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(
-                    labelText: 'Tìm PLU hoặc tên sản phẩm',
-                    prefixIcon: Icon(Icons.search),
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 8),
                 FutureBuilder<List<Json>>(
                   future: _products,
                   builder: (context, snapshot) {
@@ -2323,22 +2305,120 @@ class _CreateWarehouseOrderDialogState
                       );
                     }
                     final allProducts = snapshot.data!;
-                    final search = normalizeVietnamese(_search.text.trim());
-                    final products = allProducts.where((product) {
-                      if (search.isEmpty) return true;
-                      final searchable = normalizeVietnamese(
-                        [
-                          product['plu'],
-                          product['name'],
-                          product['barcode'],
-                        ].whereType<Object>().join(' '),
+                    final products = allProducts
+                        .where(
+                          (product) =>
+                              _quantities.containsKey(textOf(product, 'id')),
+                        )
+                        .toList();
+                    void updateUom(String plu) {
+                      final matching = allProducts.where(
+                        (product) => textOf(product, 'plu') == plu.trim(),
                       );
-                      return searchable.contains(search);
-                    }).toList();
+                      _orderUom.text = matching.isEmpty
+                          ? ''
+                          : textOf(matching.first, 'uom');
+                    }
+
+                    void addLine() {
+                      final matching = allProducts.where(
+                        (product) =>
+                            textOf(product, 'plu') == _orderPlu.text.trim(),
+                      );
+                      final quantity = int.tryParse(_orderQty.text.trim());
+                      if (matching.isEmpty ||
+                          quantity == null ||
+                          quantity <= 0 ||
+                          quantity > 1000000) {
+                        _notice(
+                          context,
+                          'Chọn PLU và nhập số thùng nguyên từ 1 đến 1.000.000.',
+                        );
+                        return;
+                      }
+                      final id = textOf(matching.first, 'id');
+                      if (_quantities.containsKey(id)) {
+                        _notice(
+                          context,
+                          'Sản phẩm đã có trong đơn; hãy sửa số thùng ở dòng bên dưới.',
+                        );
+                        return;
+                      }
+                      if (_quantities.length >= 500) {
+                        _notice(context, 'Mỗi đơn tối đa 500 sản phẩm.');
+                        return;
+                      }
+                      setState(() {
+                        _quantities[id] = quantity;
+                        _search.clear();
+                        _orderPlu.clear();
+                        _orderUom.clear();
+                        _orderQty.clear();
+                      });
+                    }
+
                     return Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          MaxidiSmartSearchBar(
+                            controller: _search,
+                            items: allProducts,
+                            hintText: 'Tìm tên sản phẩm / mã PLU',
+                            onSelected: (product) {
+                              _orderPlu.text = textOf(product, 'plu');
+                              updateUom(_orderPlu.text);
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                if (mounted) _orderQtyFocus.requestFocus();
+                              });
+                            },
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              SizedBox(
+                                width: 140,
+                                child: TextField(
+                                  controller: _orderPlu,
+                                  onChanged: updateUom,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Mã PLU',
+                                  ),
+                                ),
+                              ),
+                              SizedBox(
+                                width: 120,
+                                child: TextField(
+                                  controller: _orderUom,
+                                  readOnly: true,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Đơn vị',
+                                    filled: true,
+                                  ),
+                                ),
+                              ),
+                              SizedBox(
+                                width: 120,
+                                child: TextField(
+                                  controller: _orderQty,
+                                  focusNode: _orderQtyFocus,
+                                  keyboardType: TextInputType.number,
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.digitsOnly,
+                                  ],
+                                  onSubmitted: (_) => addLine(),
+                                  decoration: const InputDecoration(
+                                    labelText: 'Số thùng',
+                                  ),
+                                ),
+                              ),
+                              OutlinedButton(
+                                onPressed: _sending ? null : addLine,
+                                child: const Text('Thêm dòng'),
+                              ),
+                            ],
+                          ),
                           Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8),
                             child: Text(
@@ -2349,7 +2429,7 @@ class _CreateWarehouseOrderDialogState
                           Expanded(
                             child: products.isEmpty
                                 ? const Center(
-                                    child: Text('Không tìm thấy sản phẩm.'),
+                                    child: Text('Chưa có sản phẩm trong đơn.'),
                                   )
                                 : ListView.builder(
                                     itemCount: products.length,
@@ -2534,9 +2614,14 @@ class _ForecastTabState extends ConsumerState<_ForecastTab> {
         return const Center(child: CircularProgressIndicator());
       }
       final rows = snapshot.data!;
-      final reorder = rows
-          .where((row) => numberOf(row, 'suggested_uom_qty') > 0)
-          .toList();
+      final reorder =
+          rows.where((row) => numberOf(row, 'suggested_uom_qty') > 0).toList()
+            ..sort((a, b) {
+              final aLow = numberOf(a, 'current_qty') < numberOf(a, 'min_qty');
+              final bLow = numberOf(b, 'current_qty') < numberOf(b, 'min_qty');
+              if (aLow != bLow) return aLow ? -1 : 1;
+              return textOf(a, 'plu').compareTo(textOf(b, 'plu'));
+            });
       final query = normalizeVietnamese(_search.text.trim());
       final visible = reorder.where((row) {
         if (query.isEmpty) return true;
@@ -2631,6 +2716,12 @@ class _ForecastTabState extends ConsumerState<_ForecastTab> {
                         rows: [
                           for (final row in visible)
                             DataRow(
+                              color: WidgetStatePropertyAll(
+                                numberOf(row, 'current_qty') <
+                                        numberOf(row, 'min_qty')
+                                    ? const Color(0xffffebee)
+                                    : Colors.transparent,
+                              ),
                               selected: _selected.contains(
                                 textOf(row, 'product_id'),
                               ),
@@ -2747,49 +2838,6 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
 
   void _reload() => setState(() => _orders = _load());
 
-  Future<void> _cancel(Json order) async {
-    final controller = TextEditingController();
-    final reason = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Lý do hủy đơn'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 2000,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Đóng'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
-                Navigator.pop(context, controller.text.trim());
-              }
-            },
-            child: const Text('Hủy đơn'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (reason == null || !mounted) return;
-    try {
-      await ref
-          .read(apiClientProvider)
-          .dio
-          .post<Json>(
-            '/api/ms/warehouse-orders/${textOf(order, 'id')}/cancel',
-            data: {'reason': reason},
-          );
-      if (mounted) _reload();
-    } on DioException catch (error) {
-      if (mounted) _notice(context, apiError(error));
-    }
-  }
-
   Future<void> _receive(Json order) async {
     final api = ref.read(apiClientProvider).dio;
     try {
@@ -2857,33 +2905,54 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
           ),
           if (rows.isEmpty)
             const ListTile(title: Text('Không có đơn hàng phù hợp.')),
-          for (final row in rows)
-            Card(
-              child: ListTile(
-                leading: const Icon(Icons.local_shipping_outlined),
-                title: Text(
-                  '${textOf(row, 'po_code')} · ${warehouseStatusVn(textOf(row, 'status'))}',
-                ),
-                subtitle: Text(
-                  'Giao dự kiến: ${formatDateVn(textOf(row, 'expected_delivery_date'))} · ${numberOf(row, 'item_count').toInt()} dòng hàng',
-                ),
-                trailing: const ['PENDING', 'APPROVED'].contains(row['status'])
-                    ? TextButton(
-                        onPressed: () => _cancel(row),
-                        child: const Text('Hủy đơn'),
-                      )
-                    : FilledButton.tonal(
-                        onPressed:
-                            const [
-                              'SENT_TO_WH',
-                              'IN_TRANSIT',
-                            ].contains(row['status'])
-                            ? () => _receive(row)
-                            : null,
-                        child: const Text('Kiểm nhận'),
+          const Text('Nhấn đúp vào dòng để xem chi tiết'),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: DataTable(
+              columns: const [
+                DataColumn(label: Text('Đơn hàng')),
+                DataColumn(label: Text('Ngày đặt')),
+                DataColumn(label: Text('Giao dự kiến')),
+                DataColumn(label: Text('Dòng hàng')),
+                DataColumn(label: Text('Trạng thái')),
+                DataColumn(label: Text('Kiểm nhận')),
+              ],
+              rows: [
+                for (final row in rows)
+                  DataRow(
+                    cells: [
+                      for (final value in [
+                        textOf(row, 'po_code'),
+                        formatDateVn(textOf(row, 'order_date')),
+                        formatDateVn(textOf(row, 'expected_delivery_date')),
+                        numberOf(row, 'item_count').toInt().toString(),
+                        warehouseStatusVn(textOf(row, 'status')),
+                      ])
+                        DataCell(
+                          Text(value),
+                          onDoubleTap: () => showWarehouseOrderDetails(
+                            context,
+                            ref.read(apiClientProvider).dio,
+                            '/api/ms/warehouse-orders/${textOf(row, 'id')}',
+                          ),
+                        ),
+                      DataCell(
+                        FilledButton.tonal(
+                          onPressed:
+                              const [
+                                'IN_TRANSIT',
+                                'SENT_TO_WH',
+                              ].contains(row['status'])
+                              ? () => _receive(row)
+                              : null,
+                          child: const Text('Kiểm nhận'),
+                        ),
                       ),
-              ),
+                    ],
+                  ),
+              ],
             ),
+          ),
         ],
       );
     },

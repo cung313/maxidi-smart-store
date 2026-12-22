@@ -108,7 +108,8 @@ export function createStoreRouter(database: Database) {
                 COALESCE(reg.sales, 0) + CASE WHEN reg.imported THEN 0 ELSE COALESCE(legacy.sales, 0) END
                   - COALESCE(issues.amount, reg.write_off, 0) - COALESCE(refunds.amount, 0) AS amount
          FROM (
-           SELECT register_date FROM store_cash_registers WHERE store_id = store.id
+           SELECT register_date FROM store_cash_registers
+           WHERE store_id = store.id AND pos_terminal <> 'STAFF_HOURS'
            UNION
            SELECT (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
            FROM sales_orders WHERE store_id = store.id

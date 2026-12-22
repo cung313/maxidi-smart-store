@@ -138,4 +138,42 @@ describe("receiveWarehouseOrder", () => {
     expect(statements.some((sql) => sql.includes("UPDATE store_shelf_inventory"))).toBe(false);
     expect(statements.at(-1)).toBe("ROLLBACK");
   });
+
+  it.each(["PENDING", "APPROVED"])(
+    "rejects receipt in %s without updating stock",
+    async (status) => {
+      const { database, statements } = mockDatabase((text) => {
+        if (text.includes("FROM warehouse_orders") && text.includes("FOR UPDATE")) {
+          return { rows: [{ id: "order-1", po_code: "PO-1", status, store_id: "store-1" }] };
+        }
+        return {};
+      });
+      await expect(receiveWarehouseOrder(database, {
+        orderId: "order-1",
+        storeId: "store-1",
+        userId: "ms-user-1",
+        items: [{ productId: "product-1", receivedQty: 1, damagedQty: 0 }],
+      })).rejects.toMatchObject({ status: 409, code: "INVALID_ORDER_STATE" });
+      expect(statements.some((sql) => sql.includes("UPDATE store_shelf_inventory"))).toBe(false);
+      expect(statements.at(-1)).toBe("ROLLBACK");
+    },
+  );
+
+  it("continues accepting legacy shipped orders", async () => {
+    const { database } = mockDatabase((text) => {
+      if (text.includes("FROM warehouse_orders") && text.includes("FOR UPDATE")) {
+        return { rows: [{ id: "order-1", po_code: "PO-1", status: "SENT_TO_WH", store_id: "store-1" }] };
+      }
+      if (text.includes("FROM warehouse_order_items") && text.includes("FOR UPDATE")) {
+        return { rows: [{ id: "line-1", product_id: "product-1", expected_retail_qty: "1", actual_received_retail_qty: "0" }] };
+      }
+      if (text.includes("UPDATE store_shelf_inventory")) return { rows: [{ current_qty: "1" }] };
+      return { rowCount: 1 };
+    });
+    const result = await receiveWarehouseOrder(database, {
+      orderId: "order-1", storeId: "store-1", userId: "ms-user-1",
+      items: [{ productId: "product-1", receivedQty: 1, damagedQty: 0 }],
+    });
+    expect(result.status).toBe("RECEIVED_OK");
+  });
 });

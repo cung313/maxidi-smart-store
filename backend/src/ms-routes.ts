@@ -140,8 +140,8 @@ export function createMSRouter(database: Database) {
          AND ($2::TEXT IS NULL OR product.dispo_code = $2)
          AND ($3::TEXT IS NULL OR product.plu ILIKE '%' || $3 || '%'
               OR unaccent(LOWER(product.name)) LIKE unaccent(LOWER('%' || $3 || '%')))
-       ORDER BY product.name LIMIT 1000`,
-      [request.principal!.storeId, dispoCode ?? null, search || null],
+       ORDER BY product.name LIMIT CASE WHEN $4::BOOLEAN THEN NULL ELSE 1000 END`,
+      [request.principal!.storeId, dispoCode ?? null, search || null, request.query.all === "true"],
     );
     response.json(result.rows);
   });
@@ -292,7 +292,7 @@ export function createMSRouter(database: Database) {
   router.post("/forecast", async (request, response) => {
     const body = parse(forecastSchema, request.body ?? {});
     const result = await database.query<{
-      store_id: string; product_id: string; plu: string; name: string; dispo_code: string;
+      store_id: string; product_id: string; plu: string; name: string; dispo_code: string; uom: string;
       current_qty: string; in_transit_qty: string; min_qty: string; max_qty: string;
       qty_per_uom: string; lead_time_days: number; avg_daily_sales: string;
     }>(
@@ -315,7 +315,7 @@ export function createMSRouter(database: Database) {
            AND ($2::UUID[] IS NULL OR wh_item.product_id = ANY($2::UUID[]))
          GROUP BY wh_order.store_id, wh_item.product_id
        )
-       SELECT stock.store_id, product.id AS product_id, product.plu, product.name,
+       SELECT stock.store_id, product.id AS product_id, product.plu, product.name, product.uom,
               product.dispo_code,
               stock.current_qty, stock.min_qty, stock.max_qty,
               COALESCE(NULLIF(product.qty_per_uom, 0), 1) AS qty_per_uom,
@@ -361,7 +361,7 @@ export function createMSRouter(database: Database) {
              current_qty NUMERIC, in_transit_qty NUMERIC,
              projected_qty_at_delivery NUMERIC, suggested_uom_qty INTEGER,
              status TEXT, plu TEXT, product_name TEXT, lead_time_days INTEGER,
-             dispo_code TEXT
+             dispo_code TEXT, uom TEXT, min_qty NUMERIC, max_qty NUMERIC, qty_per_uom NUMERIC
            )
          ),
          saved AS (
@@ -373,7 +373,8 @@ export function createMSRouter(database: Database) {
            FROM source
            RETURNING *
          )
-         SELECT saved.*, source.plu, source.product_name, source.lead_time_days
+         SELECT saved.*, source.plu, source.product_name, source.lead_time_days,
+                source.dispo_code, source.uom, source.min_qty, source.max_qty, source.qty_per_uom
          FROM saved
          JOIN source USING (store_id, product_id)
          ORDER BY source.dispo_code, source.product_name`,
@@ -391,6 +392,10 @@ export function createMSRouter(database: Database) {
             product_name: forecast.name,
             lead_time_days: forecast.lead_time_days,
             dispo_code: forecast.dispo_code,
+            uom: forecast.uom,
+            min_qty: forecast.min_qty,
+            max_qty: forecast.max_qty,
+            qty_per_uom: forecast.qty_per_uom,
           }))),
         ],
       );
@@ -504,25 +509,8 @@ export function createMSRouter(database: Database) {
     response.json({ ...order.rows[0], items: items.rows });
   });
 
-  router.post("/warehouse-orders/:orderId/cancel", async (request, response) => {
-    const orderId = parse(uuidSchema, request.params.orderId);
-    const body = parse(z.object({ reason: z.string().trim().min(1).max(2000) }), request.body);
-    const order = await inTransaction(database, async (client) => {
-      const current = await client.query<{ status: string }>(
-        "SELECT status FROM warehouse_orders WHERE id = $1 AND store_id = $2 FOR UPDATE",
-        [orderId, request.principal!.storeId],
-      );
-      if (!current.rows[0]) throw new HttpError(404, "Không tìm thấy đơn kho", "NOT_FOUND");
-      if (!["PENDING", "APPROVED"].includes(current.rows[0].status)) {
-        throw new HttpError(409, "Không thể hủy đơn đã xuất kho hoặc đã xử lý", "INVALID_ORDER_STATE");
-      }
-      const updated = await client.query(
-        "UPDATE warehouse_orders SET status = 'CANCELLED', status_reason = $2 WHERE id = $1 RETURNING *",
-        [orderId, body.reason],
-      );
-      return updated.rows[0];
-    });
-    response.json(order);
+  router.post("/warehouse-orders/:orderId/cancel", async () => {
+    throw new HttpError(403, "Chỉ ADMIN được hủy đơn kho", "FORBIDDEN");
   });
 
   router.post("/warehouse-orders/:orderId/receive", async (request, response) => {

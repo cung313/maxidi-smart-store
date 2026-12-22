@@ -8,6 +8,7 @@ import { requireAuth } from "./auth";
 import { HttpError } from "./errors";
 import { dateSchema, parse, uuidSchema } from "./validation";
 import { calculateRevenue, lockOpenStoreDay } from "./pos-services";
+import { dateVn, reportSheet } from "./report-workbook";
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -25,6 +26,7 @@ type DailyMetric = {
   cash_total: string;
   qr_total: string;
   customer_count: number;
+  staff_hours: string;
   items_sold_count: string;
   write_off_pct: string;
   discount_pct: string;
@@ -182,6 +184,9 @@ const dailyMetricsSql = (fillDates: boolean) => `
          COALESCE(SUM(data.cash_total), 0)::NUMERIC(14,2)::TEXT AS cash_total,
          COALESCE(SUM(data.qr_total), 0)::NUMERIC(14,2)::TEXT AS qr_total,
          COALESCE(SUM(data.customer_count), 0)::INT AS customer_count,
+         COALESCE((SELECT SUM(hours.staff_hours) FROM store_cash_registers AS hours
+                   WHERE hours.register_date = dates.day
+                     AND ($3::UUID IS NULL OR hours.store_id = $3::UUID)), 0)::NUMERIC(14,2)::TEXT AS staff_hours,
          COALESCE(SUM(data.items_sold_count), 0)::NUMERIC(14,3)::TEXT AS items_sold_count,
          CASE WHEN COALESCE(SUM(data.total_sales + data.discount_total + data.voucher_total), 0) = 0 THEN 0
               ELSE ROUND(COALESCE(SUM(data.write_off_amount), 0) * 100 / SUM(data.total_sales + data.discount_total + data.voucher_total), 2) END::TEXT AS write_off_pct,
@@ -390,6 +395,9 @@ async function getDailyMetrics(database: Database, from: string, to: string, sto
       ...row,
       gross_sales: amounts.grossSales.toFixed(2),
       net_revenue: amounts.netRevenue.toFixed(2),
+      productivity: Number(row.staff_hours) > 0
+        ? Math.round(Number(row.total_sales) / Number(row.staff_hours))
+        : 0,
     };
   });
 }
@@ -589,8 +597,17 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
   };
 }
 
-function reportScope(request: { principal?: { role: string; storeId: string | null } }) {
-  return request.principal?.role === "ADMIN" ? null : request.principal?.storeId ?? null;
+function selectedScope(request: {
+  principal?: { role: string; storeId: string | null };
+  query: Record<string, unknown>;
+}) {
+  const requested = request.query.store_id === undefined
+    ? null
+    : parse(uuidSchema, request.query.store_id);
+  if (request.principal?.role !== "ADMIN" && requested && requested !== request.principal?.storeId) {
+    throw new HttpError(403, "Store accounts may only view their own report", "FORBIDDEN");
+  }
+  return request.principal?.role === "ADMIN" ? requested : request.principal?.storeId ?? null;
 }
 
 export function createSalesReportRouter(database: Database) {
@@ -613,12 +630,52 @@ export function createSalesReportRouter(database: Database) {
     if (from > to) throw new HttpError(400, "from must be on or before to", "VALIDATION_ERROR");
     const range = (new Date(`${to}T00:00:00Z`).valueOf() - new Date(`${from}T00:00:00Z`).valueOf()) / 86_400_000;
     if (range > 366) throw new HttpError(400, "Date range cannot exceed 367 days", "VALIDATION_ERROR");
-    response.json(await getDailyMetrics(database, from, to, reportScope(request)));
+    response.json(await getDailyMetrics(database, from, to, selectedScope(request)));
+  });
+
+  router.put("/daily/:date/staff-hours", async (request, response) => {
+    const date = parse(dateSchema, request.params.date);
+    const body = parse(z.object({
+      store_id: uuidSchema.optional(),
+      staff_hours: z.number().finite().min(0).max(1_000_000)
+        .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 0.000001,
+          "staff_hours supports at most two decimal places"),
+    }), request.body);
+    const storeId = request.principal!.role === "ADMIN" ? body.store_id : request.principal!.storeId;
+    if (!storeId) throw new HttpError(400, "Choose a store", "VALIDATION_ERROR");
+    if (request.principal!.role !== "ADMIN" && body.store_id && body.store_id !== storeId) {
+      throw new HttpError(403, "Store accounts may only edit their own hours", "FORBIDDEN");
+    }
+    await inTransaction(database, async (client) => {
+      const store = await client.query("SELECT id FROM stores WHERE id = $1 AND is_active = TRUE FOR UPDATE", [storeId]);
+      if (!store.rowCount) throw new HttpError(404, "Active store not found", "NOT_FOUND");
+      const registers = await client.query<{ id: string }>(
+        `SELECT id FROM store_cash_registers WHERE store_id = $1 AND register_date = $2
+         ORDER BY (pos_terminal = 'MS') DESC, (remarks = 'Imported daily report') DESC NULLS LAST, id FOR UPDATE`,
+        [storeId, date],
+      );
+      if (registers.rows.length) {
+        await client.query(
+          `UPDATE store_cash_registers SET staff_hours = CASE WHEN id = $3 THEN $4 ELSE 0 END,
+                  updated_at = NOW()
+           WHERE store_id = $1 AND register_date = $2`,
+          [storeId, date, registers.rows[0]!.id, body.staff_hours],
+        );
+      } else {
+        await client.query(
+          `INSERT INTO store_cash_registers
+             (register_date, store_id, pos_terminal, starting_drawer, status, opened_by, staff_hours)
+           VALUES ($1, $2, 'STAFF_HOURS', 0, 'Closed', $3, $4)`,
+          [date, storeId, request.principal!.id, body.staff_hours],
+        );
+      }
+    });
+    response.json({ store_id: storeId, date, staff_hours: body.staff_hours });
   });
 
   router.get("/weekly", async (request, response) => {
     const weekStart = parse(dateSchema, request.query.week_start);
-    response.json(await getWeeklyReport(database, mondayFor(weekStart), reportScope(request)));
+    response.json(await getWeeklyReport(database, mondayFor(weekStart), selectedScope(request)));
   });
 
   router.post("/import", upload.single("file"), async (request, response) => {
@@ -703,58 +760,66 @@ export function createSalesReportRouter(database: Database) {
     parse(dateSchema, from);
     parse(dateSchema, to);
     if (from > to) throw new HttpError(400, "from must be on or before to", "VALIDATION_ERROR");
-    const scope = reportScope(request);
+    if ((new Date(`${to}T00:00:00Z`).valueOf() - new Date(`${from}T00:00:00Z`).valueOf()) / 86_400_000 > 366) {
+      throw new HttpError(400, "Date range cannot exceed 367 days", "VALIDATION_ERROR");
+    }
+    const scope = selectedScope(request);
     const daily = await getDailyMetrics(database, from, to, scope);
     const weekly = await getWeeklyReport(database, mondayFor(weekStart), scope);
     const workbook = new ExcelJS.Workbook();
-    const dailySheet = workbook.addWorksheet("Báo cáo ngày");
-    dailySheet.columns = [
-      { header: "Ngày", key: "date", width: 14 },
-      { header: "Doanh thu", key: "total_sales", width: 18 },
-      { header: "Giá trị hủy", key: "write_off_amount", width: 18 },
-      { header: "% hủy", key: "write_off_pct", width: 12 },
-      { header: "Giảm giá", key: "discount_amount", width: 18 },
-      { header: "% giảm giá", key: "discount_pct", width: 14 },
-      { header: "Tiền mặt", key: "cash_total", width: 18 },
-      { header: "% tiền mặt", key: "cash_pct", width: 14 },
-      { header: "QR Pay", key: "qr_total", width: 18 },
-      { header: "% QR", key: "qr_pct", width: 12 },
-      { header: "Khách hàng / hóa đơn", key: "customer_count", width: 22 },
-      { header: "Số lượng bán", key: "items_sold_count", width: 16 },
-      { header: "Giá trị giỏ TB", key: "avg_basket_value", width: 18 },
-    ];
-    for (const row of daily) dailySheet.addRow(row);
-    const weeklySheet = workbook.addWorksheet("Báo cáo tuần");
-    weeklySheet.columns = [
-      { header: "Ngày", key: "date", width: 14 },
-      { header: "Doanh thu tuần này", key: "total_sales", width: 20 },
-      { header: "Doanh thu tuần trước", key: "last_week_sales", width: 22 },
-      { header: "WoW %", key: "wow_pct", width: 12 },
-      { header: "Giá trị hủy", key: "write_off_amount", width: 18 },
-      { header: "Giảm giá", key: "discount_amount", width: 18 },
-      { header: "Khách / hóa đơn", key: "customer_count", width: 20 },
-      { header: "Số lượng bán", key: "items_sold_count", width: 16 },
-    ];
-    for (const row of weekly.days) weeklySheet.addRow(row);
-    weeklySheet.addRow([]);
-    weeklySheet.addRow(["Tỷ lệ bán và đề xuất nhập theo sản phẩm"]);
-    weeklySheet.addRow([
-      "Cửa hàng", "PLU", "Sản phẩm", "SL TB/ngày", "SL TB/ngày tuần trước",
-      "WoW %", "Tỷ lệ đề xuất", "SL đề xuất (UOM)", "UOM",
-    ]);
-    for (const row of weekly.product_order_ratios) {
-      weeklySheet.addRow([
-        `${row.store_code} · ${row.store_name}`, row.plu, row.name, row.avg_daily_qty,
-        row.last_week_avg_daily_qty, row.wow_pct, row.suggested_order_ratio,
-        row.suggested_uom, row.uom,
+    const sum = (field: keyof typeof daily[number]) => daily.reduce((value, row) => value + Number(row[field] ?? 0), 0);
+    const sales = sum("total_sales");
+    const gross = sum("gross_sales");
+    const hours = sum("staff_hours");
+    const ratio = (numerator: number, denominator: number) => denominator === 0 ? 0 : numerator / denominator;
+    reportSheet(workbook, "Báo cáo ngày", "BÁO CÁO BÁN HÀNG THEO NGÀY",
+      `${dateVn(from)} – ${dateVn(to)}`, [
+        { title: "Ngày", kind: "text" }, { title: "Doanh thu", kind: "money" },
+        { title: "Doanh thu ròng", kind: "money" }, { title: "Hủy", kind: "money" },
+        { title: "% hủy", kind: "percent" }, { title: "Giảm", kind: "money" },
+        { title: "% giảm", kind: "percent" }, { title: "Tiền mặt", kind: "money" },
+        { title: "% tiền mặt", kind: "percent" }, { title: "QR", kind: "money" },
+        { title: "% QR", kind: "percent" }, { title: "Số khách", kind: "number" },
+        { title: "Giờ làm NV", kind: "number" }, { title: "Productivity", kind: "productivity" },
+      ], daily.map((row) => [
+        dateVn(row.date), Number(row.total_sales), Number(row.net_revenue), Number(row.write_off_amount),
+        Number(row.write_off_pct) / 100, Number(row.discount_amount), Number(row.discount_pct) / 100,
+        Number(row.cash_total), Number(row.cash_pct) / 100, Number(row.qr_total), Number(row.qr_pct) / 100,
+        Number(row.customer_count), Number(row.staff_hours ?? 0), row.productivity,
+      ]), [
+        "Tổng cộng", sales, sum("net_revenue"), sum("write_off_amount"), ratio(sum("write_off_amount"), gross),
+        sum("discount_amount"), ratio(sum("discount_amount"), gross), sum("cash_total"),
+        ratio(sum("cash_total"), sales), sum("qr_total"), ratio(sum("qr_total"), sales),
+        sum("customer_count"), hours, hours > 0 ? Math.round(sales / hours) : 0,
       ]);
-    }
-    for (const sheet of [dailySheet, weeklySheet]) {
-      sheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
-      sheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0F2942" } };
-      sheet.views = [{ state: "frozen", ySplit: 1 }];
-      sheet.autoFilter = { from: "A1", to: `${String.fromCharCode(64 + sheet.columnCount)}1` };
-    }
+    reportSheet(workbook, "Báo cáo tuần", "BÁO CÁO BÁN HÀNG THEO TUẦN",
+      `${dateVn(weekly.week_start)} – ${dateVn(weekly.week_end)}`, [
+        { title: "Ngày", kind: "text" }, { title: "Doanh thu tuần này", kind: "money" },
+        { title: "Doanh thu tuần trước", kind: "money" }, { title: "WoW", kind: "percent" },
+        { title: "Hủy", kind: "money" }, { title: "Giảm", kind: "money" },
+        { title: "Số khách", kind: "number" }, { title: "Số lượng bán", kind: "number" },
+      ], weekly.days.map((row) => [
+        dateVn(row.date), row.total_sales, row.last_week_sales, row.wow_pct === null ? null : row.wow_pct / 100,
+        row.write_off_amount, row.discount_amount, Number(row.customer_count), Number(row.items_sold_count),
+      ]), [
+        "Tổng cộng", weekly.current_week.total_sales, weekly.last_week.total_sales,
+        weekly.last_week.total_sales === 0 ? null
+          : (weekly.current_week.total_sales - weekly.last_week.total_sales) / weekly.last_week.total_sales,
+        weekly.current_week.write_off_amount, weekly.current_week.discount_amount,
+        weekly.current_week.customer_count, weekly.current_week.items_sold_count,
+      ]);
+    reportSheet(workbook, "Đề xuất sản phẩm", "TỶ LỆ BÁN VÀ ĐỀ XUẤT NHẬP",
+      `${dateVn(weekly.week_start)} – ${dateVn(weekly.week_end)}`, [
+        { title: "Cửa hàng", kind: "text" }, { title: "PLU", kind: "text" },
+        { title: "Sản phẩm", kind: "text" }, { title: "SL TB/ngày", kind: "number" },
+        { title: "SL TB/ngày tuần trước", kind: "number" }, { title: "WoW", kind: "percent" },
+        { title: "Tỷ lệ đề xuất", kind: "number" }, { title: "SL đề xuất", kind: "number" },
+        { title: "Đơn vị", kind: "text" },
+      ], weekly.product_order_ratios.map((row) => [
+        `${row.store_code} · ${row.store_name}`, row.plu, row.name, Number(row.avg_daily_qty),
+        Number(row.last_week_avg_daily_qty), row.wow_pct === null ? null : row.wow_pct / 100,
+        row.suggested_order_ratio, row.suggested_uom, row.uom,
+      ]));
     const buffer = await workbook.xlsx.writeBuffer();
     response
       .status(200)

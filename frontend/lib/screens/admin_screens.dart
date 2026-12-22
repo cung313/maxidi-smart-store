@@ -1,12 +1,15 @@
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
+import 'package:file_saver/file_saver.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/api_client.dart';
 import '../core/format.dart';
-import '../core/report_export.dart';
 import '../core/widgets.dart';
+import 'warehouse_order_details.dart';
 
 void _adminNotice(BuildContext context, String message) {
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
@@ -28,6 +31,7 @@ class _AdminRevenueScreenState extends ConsumerState<AdminRevenueScreen> {
   late DateTime _from;
   late DateTime _to;
   int? _presetDays = 1;
+  bool _exporting = false;
   late Future<List<Object?>> _data;
 
   @override
@@ -89,42 +93,30 @@ class _AdminRevenueScreenState extends ConsumerState<AdminRevenueScreen> {
     });
   }
 
-  Future<void> _export(
-    Json totals,
-    List<Json> stores,
-    List<Json> products,
-  ) async {
-    String cell(Object? value) =>
-        '"${value?.toString().replaceAll('"', '""') ?? ''}"';
-    final total = numberOf(totals, 'total_revenue');
-    final rows = <String>[
-      'Section,PLU,Name,Dispo,Revenue,Revenue share %,Quantity sold',
-      '${cell('Summary')},,,,$total,,${numberOf(totals, 'order_count').toInt()}',
-      '${cell('Average order value')},,,,'
-          '${orderCountForCsv(total, numberOf(totals, 'order_count'))},,',
-      '${cell('Daily revenue')},,,,Unavailable,,',
-      '${cell('VietQR revenue')},,,,Unavailable,,',
-      '${cell('VietQR share')},,,,,Unavailable,',
-      for (final store in stores)
-        '${cell('Store')},,${cell(textOf(store, 'store_code'))},,'
-            '${numberOf(store, 'total_revenue')},'
-            '${total <= 0 ? '' : (numberOf(store, 'total_revenue') / total * 100).toStringAsFixed(2)},',
-      for (final product in products.take(50))
-        '${cell('Product')},${cell(textOf(product, 'plu'))},'
-            '${cell(textOf(product, 'name'))},${cell(textOf(product, 'dispo_code'))},'
-            '${numberOf(product, 'revenue')},'
-            '${total <= 0 ? '' : (numberOf(product, 'revenue') / total * 100).toStringAsFixed(2)},'
-            '${numberOf(product, 'qty_sold')}',
-    ];
-    final message = await exportCsv(
-      rows.join('\r\n'),
-      'maxidi-admin-revenue-${_dateValue(_to)}.csv',
-    );
-    if (mounted) _adminNotice(context, message);
+  Future<void> _export() async {
+    setState(() => _exporting = true);
+    try {
+      final response = await ref
+          .read(apiClientProvider)
+          .dio
+          .get<List<int>>(
+            '/api/admin/revenue/export',
+            queryParameters: {'from': _dateValue(_from), 'to': _dateValue(_to)},
+            options: Options(responseType: ResponseType.bytes),
+          );
+      await FileSaver.instance.saveFile(
+        name: 'maxidi-admin-revenue-${_dateValue(_from)}-${_dateValue(_to)}',
+        bytes: Uint8List.fromList(response.data ?? const <int>[]),
+        ext: 'xlsx',
+        mimeType: MimeType.microsoftExcel,
+      );
+      if (mounted) _adminNotice(context, 'Đã xuất báo cáo Excel.');
+    } on DioException catch (error) {
+      if (mounted) _adminNotice(context, apiError(error));
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
-
-  String orderCountForCsv(double total, double orders) =>
-      orders <= 0 ? '' : (total / orders).toStringAsFixed(2);
 
   @override
   Widget build(BuildContext context) => FutureBuilder<List<Object?>>(
@@ -191,9 +183,9 @@ class _AdminRevenueScreenState extends ConsumerState<AdminRevenueScreen> {
                 label: Text('Đến ${formatDateVn(_dateValue(_to))}'),
               ),
               OutlinedButton.icon(
-                onPressed: () => _export(totals, stores, products),
+                onPressed: _exporting ? null : _export,
                 icon: const Icon(Icons.download_outlined),
-                label: const Text('Xuất báo cáo CSV'),
+                label: const Text('Xuất báo cáo Excel'),
               ),
             ],
           ),
@@ -1548,12 +1540,12 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
   Future<void> _updateStatus(Json order, String status) async {
     final id = textOf(order, 'id');
     String? reason;
-    if (status == 'REJECTED') {
+    if (status == 'REJECTED' || status == 'CANCELLED') {
       final controller = TextEditingController();
       reason = await showDialog<String>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('Lý do từ chối'),
+          title: Text(status == 'REJECTED' ? 'Lý do từ chối' : 'Lý do hủy'),
           content: TextField(
             controller: controller,
             autofocus: true,
@@ -1570,7 +1562,7 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                   Navigator.pop(context, controller.text.trim());
                 }
               },
-              child: const Text('Từ chối'),
+              child: Text(status == 'REJECTED' ? 'Từ chối' : 'Hủy đơn'),
             ),
           ],
         ),
@@ -1590,6 +1582,7 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
         _adminNotice(context, switch (status) {
           'APPROVED' => 'Đã duyệt đơn hàng.',
           'REJECTED' => 'Đã từ chối đơn hàng.',
+          'CANCELLED' => 'Đã hủy đơn hàng.',
           _ => 'Đã xuất kho, đơn đang giao.',
         });
         _reload();
@@ -1636,73 +1629,91 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
             ],
             onChanged: (value) => setState(() => _status = value ?? ''),
           ),
-          for (final order in snapshot.data!.where(
-            (row) =>
-                _status.isEmpty ||
-                textOf(row, 'status') == _status ||
-                (_status == 'IN_TRANSIT' &&
-                    textOf(row, 'status') == 'SENT_TO_WH') ||
-                (_status == 'RECEIVED_OK' &&
-                    textOf(row, 'status') == 'RECEIVED_ISSUE'),
-          ))
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    ListTile(
-                      leading: const Icon(Icons.inventory_outlined),
-                      title: Text(
-                        '${textOf(order, 'po_code')} · ${textOf(order, 'store_code')} ${textOf(order, 'store_name')}',
-                      ),
-                      subtitle: Text(
-                        '${numberOf(order, 'item_count').toInt()} dòng · Người tạo ${textOf(order, 'created_by_username')} · Ngày giao ${formatDateVn(textOf(order, 'expected_delivery_date'))}',
-                      ),
-                      trailing: Chip(
-                        label: Text(warehouseStatusVn(textOf(order, 'status'))),
-                      ),
-                    ),
-                    if (textOf(order, 'status') == 'PENDING' ||
-                        textOf(order, 'status') == 'APPROVED')
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                          child: Wrap(
-                            spacing: 8,
-                            children: [
-                              TextButton(
-                                onPressed:
-                                    _updating.contains(textOf(order, 'id'))
-                                    ? null
-                                    : () => _updateStatus(order, 'REJECTED'),
-                                child: const Text('Từ chối'),
-                              ),
-                              FilledButton(
-                                onPressed:
-                                    _updating.contains(textOf(order, 'id'))
-                                    ? null
-                                    : () => _updateStatus(
-                                        order,
-                                        textOf(order, 'status') == 'PENDING'
-                                            ? 'APPROVED'
-                                            : 'IN_TRANSIT',
-                                      ),
-                                child: Text(
-                                  textOf(order, 'status') == 'PENDING'
-                                      ? 'Duyệt đơn'
-                                      : 'Xuất kho (IN_TRANSIT)',
-                                ),
-                              ),
-                            ],
+          const Text('Nhấn đúp vào dòng để xem chi tiết'),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: DataTable(
+              columns: const [
+                DataColumn(label: Text('Đơn hàng')),
+                DataColumn(label: Text('Cửa hàng')),
+                DataColumn(label: Text('Ngày đặt')),
+                DataColumn(label: Text('Giao dự kiến')),
+                DataColumn(label: Text('Trạng thái')),
+                DataColumn(label: Text('Thao tác')),
+              ],
+              rows: [
+                for (final order in snapshot.data!.where(
+                  (row) =>
+                      _status.isEmpty ||
+                      textOf(row, 'status') == _status ||
+                      (_status == 'IN_TRANSIT' &&
+                          textOf(row, 'status') == 'SENT_TO_WH') ||
+                      (_status == 'RECEIVED_OK' &&
+                          textOf(row, 'status') == 'RECEIVED_ISSUE'),
+                ))
+                  DataRow(
+                    cells: [
+                      for (final value in [
+                        textOf(order, 'po_code'),
+                        '${textOf(order, 'store_code')} · ${textOf(order, 'store_name')}',
+                        formatDateVn(textOf(order, 'order_date')),
+                        formatDateVn(textOf(order, 'expected_delivery_date')),
+                        warehouseStatusVn(textOf(order, 'status')),
+                      ])
+                        DataCell(
+                          Text(value),
+                          onDoubleTap: () => showWarehouseOrderDetails(
+                            context,
+                            ref.read(apiClientProvider).dio,
+                            '/api/admin/warehouse-orders/${textOf(order, 'id')}',
                           ),
                         ),
+                      DataCell(
+                        const ['PENDING', 'APPROVED'].contains(order['status'])
+                            ? Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  TextButton(
+                                    onPressed:
+                                        _updating.contains(textOf(order, 'id'))
+                                        ? null
+                                        : () =>
+                                              _updateStatus(order, 'CANCELLED'),
+                                    child: const Text('Hủy đơn'),
+                                  ),
+                                  TextButton(
+                                    onPressed:
+                                        _updating.contains(textOf(order, 'id'))
+                                        ? null
+                                        : () =>
+                                              _updateStatus(order, 'REJECTED'),
+                                    child: const Text('Từ chối'),
+                                  ),
+                                  FilledButton(
+                                    onPressed:
+                                        _updating.contains(textOf(order, 'id'))
+                                        ? null
+                                        : () => _updateStatus(
+                                            order,
+                                            order['status'] == 'PENDING'
+                                                ? 'APPROVED'
+                                                : 'IN_TRANSIT',
+                                          ),
+                                    child: Text(
+                                      order['status'] == 'PENDING'
+                                          ? 'Duyệt đơn'
+                                          : 'Xuất kho',
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : const SizedBox.shrink(),
                       ),
-                  ],
-                ),
-              ),
+                    ],
+                  ),
+              ],
             ),
+          ),
         ],
       );
     },

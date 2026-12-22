@@ -391,6 +391,155 @@ describe("authentication and role boundaries", () => {
     expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
   });
 
+    it("scopes staff-hour edits to the MS store and updates only the hours under lock", async () => {
+      const login = await request(app).post("/api/auth/login").send({
+        username: "ms001", password: "correct-password",
+      });
+      const token = `Bearer ${login.body.access_token}`;
+      transactionQuery.mockClear();
+      const otherStore = "41a4f124-b1af-407a-b920-d328c119e7fe";
+      const denied = await request(app).put("/api/ms/sales-report/daily/2026-12-20/staff-hours")
+        .set("Authorization", token).send({ store_id: otherStore, staff_hours: 50 });
+      expect(denied.status).toBe(403);
+      expect(transactionQuery).not.toHaveBeenCalled();
+      const invalid = await request(app).put("/api/ms/sales-report/daily/2026-12-20/staff-hours")
+        .set("Authorization", token).send({ staff_hours: -1 });
+      expect(invalid.status).toBe(400);
+
+      const base = transactionQuery.getMockImplementation()!;
+      transactionQuery.mockImplementation(async (sql: string, values?: unknown[]) => {
+        if (sql.includes("SELECT id FROM stores WHERE id = $1 AND is_active")) {
+          return { rows: [{ id: ms.store_id }], rowCount: 1 };
+        }
+        if (sql.includes("SELECT id FROM store_cash_registers WHERE")) {
+          return { rows: [{ id: "register-1" }, { id: "register-2" }], rowCount: 2 };
+        }
+        return base(sql, values);
+      });
+      const saved = await request(app).put("/api/ms/sales-report/daily/2026-12-20/staff-hours")
+        .set("Authorization", token).send({ staff_hours: 50 });
+      expect(saved.status).toBe(200);
+      expect(transactionQuery).toHaveBeenCalledWith(
+        expect.stringContaining("staff_hours = CASE"),
+        [ms.store_id, "2026-12-20", "register-1", 50],
+      );
+      expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+    });
+
+    it("calculates productivity from sales and hours and checks report scope", async () => {
+      const login = await request(app).post("/api/auth/login").send({
+        username: "ms001", password: "correct-password",
+      });
+      const token = `Bearer ${login.body.access_token}`;
+      const base = databaseQuery.getMockImplementation()!;
+      databaseQuery.mockImplementation(async (sql: string, values?: unknown[]) => {
+        if (sql.includes("WITH registers AS")) {
+          return { rows: [{
+            date: "2026-12-20", total_sales: "12345", discount_amount: "0", voucher_total: "0",
+            write_off_amount: "0", customer_count: 7, staff_hours: "2",
+          }], rowCount: 1 };
+        }
+        return base(sql, values);
+      });
+      const response = await request(app).get("/api/ms/sales-report/daily?from=2026-12-20&to=2026-12-20")
+        .set("Authorization", token);
+      expect(response.status).toBe(200);
+      expect(response.body[0]).toMatchObject({ customer_count: 7, staff_hours: "2", productivity: 6173 });
+      const denied = await request(app)
+        .get("/api/ms/sales-report/daily?from=2026-12-20&to=2026-12-20&store_id=41a4f124-b1af-407a-b920-d328c119e7fe")
+        .set("Authorization", token);
+      expect(denied.status).toBe(403);
+    });
+    it("saves monthly checks as a single locked snapshot without changing stock", async () => {
+      const login = await request(app).post("/api/auth/login").send({
+        username: "ms001", password: "correct-password",
+      });
+      const token = `Bearer ${login.body.access_token}`;
+      transactionQuery.mockClear();
+      const base = transactionQuery.getMockImplementation()!;
+      transactionQuery.mockImplementation(async (sql: string, values?: unknown[]) => {
+        if (sql.includes("SELECT id FROM stores WHERE id = $1 AND is_active")) {
+          return { rows: [{ id: ms.store_id }], rowCount: 1 };
+        }
+        if (sql.includes("FROM store_shelf_inventory AS stock JOIN products") && sql.includes("FOR UPDATE")) {
+          return { rows: [
+            { product_id: "p1", plu: "111", name: "Sữa", uom: "hộp", current_qty: "8" },
+            { product_id: "p2", plu: "222", name: "Bánh", uom: "gói", current_qty: "5" },
+          ], rowCount: 2 };
+        }
+        if (sql.includes("INSERT INTO monthly_inventory_checks")) return { rows: [{ id: "check-1" }], rowCount: 1 };
+        return base(sql, values);
+      });
+      const response = await request(app).post("/api/inventory-checks/monthly")
+        .set("Authorization", token)
+        .send({ items: [{ plu: "111", actual_qty: 7 }, { plu: "222", actual_qty: 6 }] });
+      expect(response.status).toBe(201);
+      expect(transactionQuery).toHaveBeenCalledWith(
+        expect.stringContaining("FOR UPDATE OF stock"), [ms.store_id, ["111", "222"]],
+      );
+      expect(transactionQuery.mock.calls.filter(([sql]) => String(sql).includes("INSERT INTO monthly_inventory_check_items"))).toHaveLength(2);
+      expect(transactionQuery.mock.calls.some(([sql]) => String(sql).includes("UPDATE store_shelf_inventory"))).toBe(false);
+      expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+    });
+
+    it("enforces STO store scope and stores product snapshots as one document", async () => {
+      const login = await request(app).post("/api/auth/login").send({
+        username: "ms001", password: "correct-password",
+      });
+      const token = `Bearer ${login.body.access_token}`;
+      transactionQuery.mockClear();
+      const denied = await request(app).post("/api/inventory-checks/sto")
+        .set("Authorization", token).send({
+          store_id: "41a4f124-b1af-407a-b920-d328c119e7fe", sto_number: "STO-1",
+          items: [{ plu: "111", expected_qty: 8, actual_qty: 7 }],
+        });
+      expect(denied.status).toBe(403);
+      expect(transactionQuery).not.toHaveBeenCalled();
+      const base = transactionQuery.getMockImplementation()!;
+      transactionQuery.mockImplementation(async (sql: string, values?: unknown[]) => {
+        if (sql.includes("SELECT id FROM stores WHERE id = $1 AND is_active")) {
+          return { rows: [{ id: ms.store_id }], rowCount: 1 };
+        }
+        if (sql.includes("SELECT plu, name, uom FROM products")) {
+          return { rows: [{ plu: "111", name: "Sữa", uom: "hộp" }], rowCount: 1 };
+        }
+        if (sql.includes("INSERT INTO sto_receipt_checks")) return { rows: [{ id: "sto-1" }], rowCount: 1 };
+        return base(sql, values);
+      });
+      const saved = await request(app).post("/api/inventory-checks/sto").set("Authorization", token)
+        .send({ sto_number: "STO-1", items: [{ plu: "111", expected_qty: 8, actual_qty: 7, reason: "Thiếu" }] });
+      expect(saved.status).toBe(201);
+      expect(transactionQuery).toHaveBeenCalledWith(
+        expect.stringContaining("INSERT INTO sto_receipt_check_items"),
+        ["sto-1", "111", "Sữa", "hộp", 8, 7, "Thiếu"],
+      );
+      expect(transactionQuery).toHaveBeenCalledWith("COMMIT");
+    });
+  it("rolls back a monthly check when a line cannot be saved", async () => {
+    const login = await request(app).post("/api/auth/login").send({
+      username: "ms001", password: "correct-password",
+    });
+    const base = transactionQuery.getMockImplementation()!;
+    transactionQuery.mockClear();
+    transactionQuery.mockImplementation(async (sql: string, values?: unknown[]) => {
+      if (sql.includes("SELECT id FROM stores WHERE id = $1 AND is_active")) {
+        return { rows: [{ id: ms.store_id }], rowCount: 1 };
+      }
+      if (sql.includes("FROM store_shelf_inventory AS stock JOIN products") && sql.includes("FOR UPDATE")) {
+        return { rows: [{ product_id: "p1", plu: "111", name: "Sữa", uom: "hộp", current_qty: "8" }], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO monthly_inventory_checks")) return { rows: [{ id: "check-1" }], rowCount: 1 };
+      if (sql.includes("INSERT INTO monthly_inventory_check_items")) throw new Error("database failure");
+      return base(sql, values);
+    });
+    const response = await request(app).post("/api/inventory-checks/monthly")
+      .set("Authorization", `Bearer ${login.body.access_token}`)
+      .send({ items: [{ plu: "111", actual_qty: 7 }] });
+    expect(response.status).toBe(500);
+    expect(transactionQuery).toHaveBeenCalledWith("ROLLBACK");
+    expect(transactionQuery).not.toHaveBeenCalledWith("COMMIT");
+  });
+
   it("only advances warehouse orders from PENDING to APPROVED to IN_TRANSIT", async () => {
     const login = await request(app).post("/api/auth/login").send({
       username: "admin",
@@ -447,6 +596,37 @@ describe("authentication and role boundaries", () => {
       .set("Authorization", authorization)
       .send({ status: "REJECTED", reason: "Không đủ hàng" });
     expect(retry.status).toBe(409);
+  });
+
+  it("allows only ADMIN to cancel an unshipped warehouse order with a reason", async () => {
+    const msLogin = await request(app).post("/api/auth/login").send({
+      username: "ms001", password: "correct-password",
+    });
+    transactionQuery.mockClear();
+    const forbidden = await request(app)
+      .post(`/api/ms/warehouse-orders/${warehouseOrderId}/cancel`)
+      .set("Authorization", `Bearer ${msLogin.body.access_token}`)
+      .send({ reason: "Changed mind" });
+    expect(forbidden.status).toBe(403);
+    expect(transactionQuery).not.toHaveBeenCalled();
+
+    const adminLogin = await request(app).post("/api/auth/login").send({
+      username: "admin", password: "correct-password",
+    });
+    const endpoint = `/api/admin/warehouse-orders/${warehouseOrderId}/status`;
+    const authorization = `Bearer ${adminLogin.body.access_token}`;
+    expect((await request(app).patch(endpoint).set("Authorization", authorization)
+      .send({ status: "CANCELLED" })).status).toBe(400);
+    const cancelled = await request(app).patch(endpoint).set("Authorization", authorization)
+      .send({ status: "CANCELLED", reason: "Không còn nhu cầu" });
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.status).toBe("CANCELLED");
+    expect(transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining("status_reason = $3"),
+      [warehouseOrderId, "CANCELLED", "Không còn nhu cầu"],
+    );
+    expect((await request(app).patch(endpoint).set("Authorization", authorization)
+      .send({ status: "CANCELLED", reason: "Lặp lại" })).status).toBe(409);
   });
 
   it("creates an order for the JWT store with the Dispo lead time", async () => {

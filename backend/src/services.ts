@@ -117,7 +117,7 @@ export async function lockWarehouseOrder(client: DbClient, storeId: string, orde
   );
   if (!order.rows[0]) throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
   if (!["SENT_TO_WH", "IN_TRANSIT"].includes(order.rows[0].status)) {
-    throw new HttpError(409, "Warehouse order has already been received", "INVALID_ORDER_STATE");
+    throw new HttpError(409, "Warehouse order is not in transit", "INVALID_ORDER_STATE");
   }
   return order.rows[0];
 }

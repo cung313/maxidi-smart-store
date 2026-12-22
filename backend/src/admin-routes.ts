@@ -1,4 +1,5 @@
 import { Router } from "express";
+import ExcelJS from "exceljs";
 import { z } from "zod";
 import type { Database } from "./db";
 import { inTransaction } from "./db";
@@ -7,6 +8,7 @@ import { hashPassword } from "./auth";
 import { HttpError } from "./errors";
 import { parse, dateSchema, uuidSchema } from "./validation";
 import { getRevenueMetrics } from "./sales-report-routes";
+import { dateVn, reportSheet } from "./report-workbook";
 
 const storeSchema = z.object({
   store_code: z.string().trim().min(1).max(20),
@@ -57,10 +59,10 @@ const shortageUpdateSchema = z.object({
   note: z.string().trim().max(4000).nullable().optional(),
 });
 const warehouseOrderStatusSchema = z.object({
-  status: z.enum(["APPROVED", "IN_TRANSIT", "REJECTED"]),
+  status: z.enum(["APPROVED", "IN_TRANSIT", "REJECTED", "CANCELLED"]),
   reason: z.string().trim().min(1).max(2000).optional(),
-}).refine((value) => value.status !== "REJECTED" || !!value.reason, {
-  message: "Vui lòng nhập lý do từ chối",
+}).refine((value) => !["REJECTED", "CANCELLED"].includes(value.status) || !!value.reason, {
+  message: "Vui lòng nhập lý do từ chối hoặc hủy",
   path: ["reason"],
 });
 const activeSchema = z.object({ is_active: z.boolean() });
@@ -416,9 +418,11 @@ export function createAdminRouter(database: Database) {
     response.json({ ...summary, store_count: stores.rows[0]?.count ?? 0 });
   });
 
-  router.get("/revenue/by-store", async (request, response) => {
-    const { from, to } = filters(request);
-    const result = await database.query(
+  async function revenueByStore(from?: string, to?: string) {
+    const result = await database.query<{
+      store_id: string; store_code: string; store_name: string;
+      user_id: string | null; username: string | null; full_name: string | null;
+    }>(
       `SELECT store.id AS store_id, store.store_code, store.store_name,
               account.id AS user_id, account.username, account.full_name
        FROM stores AS store
@@ -434,11 +438,10 @@ export function createAdminRouter(database: Database) {
       ...await getRevenueMetrics(database, from ?? null, to ?? null, store.store_id),
     })));
     rows.sort((a, b) => Number(b.total_revenue) - Number(a.total_revenue));
-    response.json(rows);
-  });
+    return rows;
+  }
 
-  router.get("/revenue/top-products", async (request, response) => {
-    const { from, to } = filters(request);
+  async function topProducts(from?: string, to?: string) {
     const result = await database.query(
       `SELECT product.id AS product_id, product.plu, product.name, product.dispo_code,
               SUM(item.qty)::NUMERIC(14,2) AS qty_sold,
@@ -472,7 +475,54 @@ export function createAdminRouter(database: Database) {
        GROUP BY product.id ORDER BY qty_sold DESC LIMIT 50`,
       [from ?? null, to ?? null],
     );
-    response.json(result.rows);
+    return result.rows;
+  }
+
+  router.get("/revenue/by-store", async (request, response) => {
+    const { from, to } = filters(request);
+    response.json(await revenueByStore(from, to));
+  });
+
+  router.get("/revenue/top-products", async (request, response) => {
+    const { from, to } = filters(request);
+    response.json(await topProducts(from, to));
+  });
+
+  router.get("/revenue/export", async (request, response) => {
+    const { from, to } = filters(request);
+    if (!from || !to || from > to) throw new HttpError(400, "A valid date range is required", "VALIDATION_ERROR");
+    const [summary, stores, products] = await Promise.all([
+      getRevenueMetrics(database, from, to, null),
+      revenueByStore(from, to),
+      topProducts(from, to),
+    ]);
+    const workbook = new ExcelJS.Workbook();
+    const total = Number(summary.total_revenue);
+    const period = `${dateVn(from)} – ${dateVn(to)}`;
+    reportSheet(workbook, "Theo cửa hàng", "TỔNG QUAN DOANH THU TOÀN CHUỖI", period, [
+      { title: "Cửa hàng", kind: "text" }, { title: "Doanh thu ròng", kind: "money" },
+      { title: "Tỷ trọng", kind: "percent" }, { title: "Số khách", kind: "number" },
+      { title: "Giá trị trung bình", kind: "money" },
+    ], stores.map((store) => [
+      `${store.store_code} · ${store.store_name}`, Number(store.total_revenue),
+      total === 0 ? 0 : Number(store.total_revenue) / total,
+      Number(store.order_count), Number(store.average_order_value),
+    ]), [
+      "Tổng cộng", total, total === 0 ? 0 : 1, Number(summary.order_count),
+      Number(summary.average_order_value),
+    ]);
+    reportSheet(workbook, "Sản phẩm", "SẢN PHẨM BÁN CHẠY", period, [
+      { title: "PLU", kind: "text" }, { title: "Sản phẩm", kind: "text" },
+      { title: "Dispo", kind: "text" }, { title: "Doanh thu", kind: "money" },
+      { title: "Tỷ trọng trên doanh thu ròng", kind: "percent" }, { title: "Số lượng bán", kind: "number" },
+    ], products.map((product) => [
+      String(product.plu), String(product.name), String(product.dispo_code),
+      Number(product.revenue), total === 0 ? 0 : Number(product.revenue) / total, Number(product.qty_sold),
+    ]));
+    const buffer = await workbook.xlsx.writeBuffer();
+    response.status(200).type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+      .set("Content-Disposition", `attachment; filename="maxidi-admin-revenue-${from}-${to}.xlsx"`)
+      .send(Buffer.from(buffer));
   });
 
   router.get("/warehouse-orders", async (request, response) => {
@@ -493,6 +543,25 @@ export function createAdminRouter(database: Database) {
     response.json(result.rows);
   });
 
+  router.get("/warehouse-orders/:orderId", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const order = await database.query(
+      `SELECT wh.*, store.store_code, store.store_name
+       FROM warehouse_orders AS wh JOIN stores AS store ON store.id = wh.store_id
+       WHERE wh.id = $1`,
+      [orderId],
+    );
+    if (!order.rows[0]) throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
+    const items = await database.query(
+      `SELECT line.*, product.plu, product.name AS product_name, product.uom
+       FROM warehouse_order_items AS line
+       JOIN products AS product ON product.id = line.product_id
+       WHERE line.wh_order_id = $1 ORDER BY product.plu`,
+      [orderId],
+    );
+    response.json({ ...order.rows[0], items: items.rows });
+  });
+
   router.patch("/warehouse-orders/:orderId/status", async (request, response) => {
     const orderId = parse(uuidSchema, request.params.orderId);
     const body = parse(warehouseOrderStatusSchema, request.body);
@@ -505,7 +574,7 @@ export function createAdminRouter(database: Database) {
       if (!currentStatus) {
         throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
       }
-      const allowed = body.status === "REJECTED"
+      const allowed = body.status === "REJECTED" || body.status === "CANCELLED"
         ? ["PENDING", "APPROVED"].includes(currentStatus)
         : currentStatus === (body.status === "APPROVED" ? "PENDING" : "APPROVED");
       if (!allowed) {

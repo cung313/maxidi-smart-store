@@ -8,6 +8,7 @@ import 'screens/ai_shelf_audit_screen.dart';
 import 'screens/auth_screens.dart';
 import 'screens/barcodes_screen.dart';
 import 'screens/ms_screens.dart';
+import 'screens/inventory_checks_screen.dart';
 import 'screens/pos_screen.dart';
 import 'screens/portal.dart';
 import 'screens/reconciliation_screen.dart';
@@ -41,6 +42,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         '/stores-map',
         '/write-offs',
         '/barcodes',
+        '/audit',
       };
       if (auth.role == 'ADMIN' &&
           !isAdminPath &&
@@ -80,7 +82,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/audit',
-            builder: (context, state) => const ShelfAuditScreen(),
+            builder: (context, state) => const InventoryChecksScreen(),
           ),
           GoRoute(
             path: '/shelf-audit',

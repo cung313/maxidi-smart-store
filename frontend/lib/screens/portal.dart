@@ -16,11 +16,7 @@ class PortalShell extends ConsumerWidget {
     _NavItem('Báo cáo bán hàng', '/sales-report', Icons.bar_chart_outlined),
     _NavItem('Tồn kệ ERP', '/shelf', Icons.inventory_2_outlined),
     _NavItem('Dự báo & đơn kho', '/inbound', Icons.local_shipping_outlined),
-    _NavItem(
-      'Kiểm kê quầy kệ (thủ công)',
-      '/audit',
-      Icons.photo_camera_outlined,
-    ),
+    _NavItem('Kiểm kê tháng & STO', '/audit', Icons.photo_camera_outlined),
     _NavItem(
       'Quét kệ AI & gợi ý nhập',
       '/shelf-audit',
@@ -46,6 +42,7 @@ class PortalShell extends ConsumerWidget {
     _NavItem('Cập nhật giá bán', '/admin/prices', Icons.sell_outlined),
     _NavItem('In mã vạch', '/barcodes', Icons.qr_code_2_outlined),
     _NavItem('Báo cáo bán hàng', '/sales-report', Icons.bar_chart_outlined),
+    _NavItem('Kiểm kê tháng & STO', '/audit', Icons.fact_check_outlined),
     _NavItem('Bản đồ cửa hàng', '/stores-map', Icons.map_outlined),
     _NavItem(
       'Hủy hàng / Write Off',
