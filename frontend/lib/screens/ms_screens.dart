@@ -279,10 +279,7 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
         '/api/ms/warehouse-orders',
         queryParameters: {'status': 'SENT_TO_WH'},
       ),
-      api.get<List<dynamic>>(
-        '/api/ms/warehouse-orders',
-        queryParameters: {'status': 'IN_TRANSIT'},
-      ),
+      api.get<List<dynamic>>('/api/ms/warehouse-orders'),
       api.get<List<dynamic>>('/api/ms/products'),
     ]);
     List<dynamic>? sales;
@@ -295,7 +292,12 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
     } on DioException catch (error) {
       _salesError = apiError(error);
     }
-    return [...results.map((response) => response.data), sales];
+    return [
+      ...results.map((response) => response.data),
+      sales,
+      deliveryMigrationRequired(results[2]) ||
+          deliveryMigrationRequired(results[3]),
+    ];
   }
 
   void _reload() => setState(() => _data = _load());
@@ -391,7 +393,17 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
       final revenue = asJson(snapshot.data![0]);
       final shelf = asJsonList(snapshot.data![1]);
       final warehouseSent = asJsonList(snapshot.data![2]);
-      final warehouseTransit = asJsonList(snapshot.data![3]);
+      final warehouseTransit = asJsonList(snapshot.data![3])
+          .where(
+            (order) =>
+                order['received_at'] == null &&
+                const [
+                  'IN_TRANSIT',
+                  'SHIPPING',
+                  'DELIVERED',
+                ].contains(order['status']),
+          )
+          .toList();
       final products = asJsonList(snapshot.data![4]);
       final sales = snapshot.data![5] == null
           ? <Json>[]
@@ -427,6 +439,7 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
         child: ListView(
           padding: const EdgeInsets.all(24),
           children: [
+            if (snapshot.data![6] == true) const WarehouseDeliveryWarning(),
             PageHeading(
               title: 'Tổng quan doanh thu',
               subtitle: 'Báo cáo ${_date(_from)} — ${_date(_to)}',
@@ -763,7 +776,7 @@ class _MsDashboardScreenState extends ConsumerState<MsDashboardScreen> {
                   icon: Icons.local_shipping_outlined,
                   tint: const Color(0xffe7edf4),
                   detail:
-                      '${warehouseSent.length} gửi kho · ${warehouseTransit.length} đang vận chuyển',
+                      '${warehouseSent.length} gửi kho · ${warehouseTransit.length} đang giao hoặc chờ kiểm nhận',
                 ),
               ],
             ),
@@ -2819,7 +2832,7 @@ class _WarehouseOrdersTab extends ConsumerStatefulWidget {
 }
 
 class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
-  late Future<List<Json>> _orders;
+  late Future<WarehouseOrderListResult> _orders;
   String _status = '';
 
   @override
@@ -2828,12 +2841,15 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
     _orders = _load();
   }
 
-  Future<List<Json>> _load() async {
+  Future<WarehouseOrderListResult> _load() async {
     final response = await ref
         .read(apiClientProvider)
         .dio
         .get<List<dynamic>>('/api/ms/warehouse-orders');
-    return asJsonList(response.data);
+    return WarehouseOrderListResult(
+      asJsonList(response.data),
+      deliveryMigrationRequired(response),
+    );
   }
 
   void _reload() => setState(() => _orders = _load());
@@ -2858,7 +2874,7 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<Json>>(
+  Widget build(BuildContext context) => FutureBuilder<WarehouseOrderListResult>(
     future: _orders,
     builder: (context, snapshot) {
       if (snapshot.hasError) {
@@ -2867,7 +2883,7 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
       if (!snapshot.hasData) {
         return const Center(child: CircularProgressIndicator());
       }
-      final rows = snapshot.data!
+      final rows = snapshot.data!.orders
           .where(
             (row) =>
                 _status.isEmpty ||
@@ -2881,6 +2897,8 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
       return ListView(
         padding: const EdgeInsets.all(20),
         children: [
+          if (snapshot.data!.migrationRequired)
+            const WarehouseDeliveryWarning(),
           DropdownButton<String>(
             value: _status,
             items: [
@@ -2892,12 +2910,16 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
                 'PENDING',
                 'APPROVED',
                 'IN_TRANSIT',
+                'DELIVERED',
                 'RECEIVED_OK',
                 'REJECTED',
                 'CANCELLED',
               ])
                 DropdownMenuItem(
                   value: status,
+                  enabled:
+                      status != 'DELIVERED' ||
+                      !snapshot.data!.migrationRequired,
                   child: Text(warehouseStatusVn(status)),
                 ),
             ],
@@ -2926,7 +2948,10 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
                         formatDateVn(textOf(row, 'order_date')),
                         formatDateVn(textOf(row, 'expected_delivery_date')),
                         numberOf(row, 'item_count').toInt().toString(),
-                        warehouseStatusVn(textOf(row, 'status')),
+                        textOf(row, 'status') == 'DELIVERED' &&
+                                row['received_at'] == null
+                            ? 'Đã giao · Chưa kiểm nhận'
+                            : warehouseStatusVn(textOf(row, 'status')),
                       ])
                         DataCell(
                           Text(value),
@@ -2940,9 +2965,12 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
                         FilledButton.tonal(
                           onPressed:
                               const [
-                                'IN_TRANSIT',
-                                'SENT_TO_WH',
-                              ].contains(row['status'])
+                                    'IN_TRANSIT',
+                                    'SENT_TO_WH',
+                                    'SHIPPING',
+                                    'DELIVERED',
+                                  ].contains(row['status']) &&
+                                  row['received_at'] == null
                               ? () => _receive(row)
                               : null,
                           child: const Text('Kiểm nhận'),

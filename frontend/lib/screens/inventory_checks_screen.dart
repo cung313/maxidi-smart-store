@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import '../core/api_client.dart';
 import '../core/auth_controller.dart' show authControllerProvider;
 import '../core/format.dart';
+import '../core/detail_dialog.dart';
 import '../core/widgets.dart';
 import 'ms_screens.dart' show ShelfAuditScreen;
 
@@ -306,53 +307,65 @@ class _InventoryCheckTabState extends ConsumerState<_InventoryCheckTab>
       if (!mounted) return;
       await showDialog<void>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: Text(
-            widget.sto
-                ? 'STO ${textOf(detail, 'sto_number')}'
-                : 'Biên bản kiểm kê tháng',
-          ),
-          content: SizedBox(
-            width: 650,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '${textOf(detail, 'store_code')} · ${textOf(detail, 'store_name')}',
-                  ),
-                  Text(formatDateTimeVn(textOf(detail, 'created_at'))),
-                  if (textOf(detail, 'note').isNotEmpty)
-                    Text(textOf(detail, 'note')),
-                  if (bytes != null)
-                    Image.memory(
-                      bytes,
-                      height: 200,
-                      errorBuilder: (_, _, _) =>
-                          const Text('Không đọc được ảnh biên bản.'),
-                    ),
-                  for (final item in asJsonList(detail['items']))
-                    ListTile(
-                      title: Text(
-                        '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
-                      ),
-                      subtitle: Text(
-                        '${widget.sto ? 'Trên STO' : 'Tồn sổ'}: ${numberOf(item, widget.sto ? 'expected_qty' : 'book_qty')} · Thực: ${numberOf(item, 'actual_qty')} · Lệch: ${numberOf(item, 'diff_qty')} ${textOf(item, 'uom')}',
-                      ),
-                      trailing: widget.sto && textOf(item, 'reason').isNotEmpty
-                          ? Text(textOf(item, 'reason'))
-                          : null,
-                    ),
-                ],
+        builder: (context) => DetailDialog(
+          title: widget.sto
+              ? 'STO ${textOf(detail, 'sto_number')}'
+              : 'Biên bản kiểm kê tháng',
+          status: textOf(detail, 'status'),
+          metadata: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${textOf(detail, 'store_code')} · ${textOf(detail, 'store_name')}',
               ),
-            ),
+              Text(formatDateTimeVn(textOf(detail, 'created_at'))),
+              if (textOf(detail, 'note').isNotEmpty)
+                Text(textOf(detail, 'note')),
+              if (bytes != null)
+                Image.memory(
+                  bytes,
+                  height: 200,
+                  errorBuilder: (_, _, _) =>
+                      const Text('Không đọc được ảnh biên bản.'),
+                ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Đóng'),
-            ),
+          children: [
+            for (final item in asJsonList(detail['items']))
+              ListTile(
+                title: Text(
+                  '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
+                ),
+                subtitle: Wrap(
+                  spacing: 12,
+                  children: [
+                    SizedBox(
+                      width: 110,
+                      child: Text(
+                        '${widget.sto ? 'Trên STO' : 'Tồn sổ'}: ${numberOf(item, widget.sto ? 'expected_qty' : 'book_qty')}',
+                        textAlign: TextAlign.right,
+                      ),
+                    ),
+                    SizedBox(
+                      width: 110,
+                      child: Text(
+                        'Thực: ${numberOf(item, 'actual_qty')} ${textOf(item, 'uom')}',
+                        textAlign: TextAlign.right,
+                      ),
+                    ),
+                    if (textOf(item, 'reason').isNotEmpty)
+                      Text(textOf(item, 'reason')),
+                  ],
+                ),
+                trailing: StatusBadge(
+                  numberOf(item, 'diff_qty') == 0
+                      ? 'MATCHED'
+                      : numberOf(item, 'diff_qty') < 0
+                      ? 'SHORTAGE'
+                      : 'DRAFT',
+                  label: 'Lệch: ${numberOf(item, 'diff_qty')}',
+                ),
+              ),
           ],
         ),
       );

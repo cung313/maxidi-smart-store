@@ -9,6 +9,7 @@ import { HttpError } from "./errors";
 import { parse, dateSchema, uuidSchema } from "./validation";
 import { getRevenueMetrics } from "./sales-report-routes";
 import { dateVn, reportSheet } from "./report-workbook";
+import { autoDeliverWarehouseOrders } from "./services";
 
 const storeSchema = z.object({
   store_code: z.string().trim().min(1).max(20),
@@ -527,6 +528,11 @@ export function createAdminRouter(database: Database) {
 
   router.get("/warehouse-orders", async (request, response) => {
     const status = queryString(request.query.status);
+    const deliveryReady = await autoDeliverWarehouseOrders(database);
+    response.set("X-Maxidi-Delivery-Automation", deliveryReady ? "active" : "migration-required");
+    if (!deliveryReady && status === "DELIVERED") {
+      throw new HttpError(503, "Tự cập nhật trạng thái giao hàng chưa khả dụng: cần áp dụng migration 20261224_order_delivery_and_transfer_filters.sql", "MIGRATION_REQUIRED");
+    }
     const result = await database.query(
       `SELECT order_row.*, store.store_code, store.store_name,
               account.username AS created_by_username,
@@ -545,6 +551,8 @@ export function createAdminRouter(database: Database) {
 
   router.get("/warehouse-orders/:orderId", async (request, response) => {
     const orderId = parse(uuidSchema, request.params.orderId);
+    response.set("X-Maxidi-Delivery-Automation",
+      await autoDeliverWarehouseOrders(database) ? "active" : "migration-required");
     const order = await database.query(
       `SELECT wh.*, store.store_code, store.store_name
        FROM warehouse_orders AS wh JOIN stores AS store ON store.id = wh.store_id

@@ -29,6 +29,17 @@ const statusSchema = z.object({
   status: z.enum(["APPROVED", "IN_TRANSIT", "RECEIVED"]),
 });
 
+const listSchema = z.object({
+  q: z.string().trim().max(200).optional(),
+  from_date: z.string().date().optional(),
+  to_date: z.string().date().optional(),
+  status: z.enum(["DRAFT", "PENDING", "POSTED", "CANCELLED", "APPROVED", "IN_TRANSIT", "RECEIVED"]).optional(),
+  from_store_id: uuidSchema.optional(),
+  to_store_id: uuidSchema.optional(),
+  page: z.coerce.number().int().min(1).max(100000).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+}).refine((value) => !value.from_date || !value.to_date || value.from_date <= value.to_date);
+
 const draftItemSchema = z.object({
   product_id: uuidSchema,
   qty: z.number().finite().positive().max(1_000_000)
@@ -128,6 +139,7 @@ export function createTransferRouter(database: Database) {
 
   router.get("/", async (request, response) => {
     const principal = request.principal!;
+    const filters = parse(listSchema, request.query);
     const requestedStoreId = typeof request.query.store_id === "string"
       ? parse(uuidSchema, request.query.store_id)
       : null;
@@ -137,6 +149,12 @@ export function createTransferRouter(database: Database) {
     }
     const storeFilter = principal.role === "ADMIN" ? requestedStoreId : principal.storeId;
     const ebtOnly = request.query.ebt_only === "true";
+    const search = filters.q
+      ? `%${filters.q.replace(/[\\%_]/g, "\\$&")}%`
+      : null;
+    const paginated = filters.page !== undefined || filters.limit !== undefined;
+    const limit = paginated ? (filters.limit ?? 50) : (ebtOnly ? null : 500);
+    const offset = paginated ? ((filters.page ?? 1) - 1) * (filters.limit ?? 50) : 0;
     const result = await database.query(
       `SELECT transfer.*,
               sender.store_code AS from_store_code, sender.store_name AS from_store_name,
@@ -162,9 +180,29 @@ export function createTransferRouter(database: Database) {
        ) AS items ON TRUE
        WHERE ($1::UUID IS NULL OR transfer.from_store_id = $1 OR transfer.to_store_id = $1)
          AND (NOT $2::BOOLEAN OR transfer.status IN ('DRAFT', 'POSTED', 'CANCELLED'))
-       ORDER BY transfer.created_at DESC
-       LIMIT CASE WHEN $2::BOOLEAN THEN NULL ELSE 500 END`,
-      [storeFilter, ebtOnly],
+         AND ($3::TEXT IS NULL OR transfer.doc_no ILIKE $3 OR sender.store_code ILIKE $3
+           OR sender.store_name ILIKE $3 OR recipient.store_code ILIKE $3
+           OR recipient.store_name ILIKE $3 OR transfer.reason ILIKE $3
+           OR transfer.remarks ILIKE $3 OR transfer.order_no ILIKE $3
+           OR EXISTS (
+             SELECT 1 FROM store_transfer_items AS search_line
+             JOIN products AS search_product ON search_product.id = search_line.product_id
+             WHERE search_line.transfer_id = transfer.id
+               AND (search_product.plu ILIKE $3 OR search_product.name ILIKE $3
+                    OR search_line.product_name_snapshot ILIKE $3 OR search_line.note ILIKE $3)
+           ))
+         AND ($4::DATE IS NULL OR COALESCE(transfer.posting_date,
+               (transfer.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE) >= $4::DATE)
+         AND ($5::DATE IS NULL OR COALESCE(transfer.posting_date,
+               (transfer.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE) <= $5::DATE)
+         AND ($6::TEXT IS NULL OR transfer.status = $6)
+         AND ($7::UUID IS NULL OR transfer.from_store_id = $7)
+         AND ($8::UUID IS NULL OR transfer.to_store_id = $8)
+       ORDER BY transfer.created_at DESC, transfer.id DESC
+       LIMIT $9::INTEGER OFFSET $10::INTEGER`,
+      [storeFilter, ebtOnly, search, filters.from_date ?? null, filters.to_date ?? null,
+        filters.status ?? null, filters.from_store_id ?? null, filters.to_store_id ?? null,
+        limit, offset],
     );
     response.json(result.rows);
   });

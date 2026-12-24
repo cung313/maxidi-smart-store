@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -13,6 +14,7 @@ import 'package:latlong2/latlong.dart';
 import '../core/api_client.dart';
 import '../core/auth_controller.dart' show authControllerProvider;
 import '../core/format.dart';
+import '../core/detail_dialog.dart';
 import '../core/widgets.dart';
 
 const _mapCenter = LatLng(10.9804, 106.6650);
@@ -900,6 +902,17 @@ class StoresMapScreen extends ConsumerStatefulWidget {
 class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
   final _plu = TextEditingController();
   final _mapSearch = TextEditingController();
+  final _transferSearch = TextEditingController();
+  Timer? _transferDebounce;
+  DateTime? _transferFrom;
+  DateTime? _transferTo;
+  String? _transferFromStore;
+  String? _transferToStore;
+  String? _transferStatus;
+  int _transferPage = 1;
+  int _transferRequest = 0;
+  bool _transfersLoading = false;
+  String? _transfersError;
   final _mapController = MapController();
   List<Json> _stores = [];
   List<Json> _transfers = [];
@@ -927,6 +940,8 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
   void dispose() {
     _plu.dispose();
     _mapSearch.dispose();
+    _transferSearch.dispose();
+    _transferDebounce?.cancel();
     _mapController.dispose();
     super.dispose();
   }
@@ -1029,6 +1044,11 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
   }
 
   Future<void> _loadTransfers() async {
+    final requestId = ++_transferRequest;
+    setState(() {
+      _transfersLoading = true;
+      _transfersError = null;
+    });
     try {
       final response = await ref
           .read(apiClientProvider)
@@ -1036,14 +1056,73 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
           .get<List<dynamic>>(
             '/api/transfers',
             queryParameters: {
-              if (_sourceStoreId != null && _sourceStoreId!.isNotEmpty)
-                'store_id': _sourceStoreId,
+              if (_transferSearch.text.trim().isNotEmpty)
+                'q': _transferSearch.text.trim(),
+              if (_transferFrom != null)
+                'from_date': _dateString(_transferFrom!),
+              if (_transferTo != null) 'to_date': _dateString(_transferTo!),
+              if (_transferFromStore != null)
+                'from_store_id': _transferFromStore,
+              if (_transferToStore != null) 'to_store_id': _transferToStore,
+              if (_transferStatus != null) 'status': _transferStatus,
+              'page': _transferPage,
+              'limit': 50,
             },
           );
-      if (mounted) setState(() => _transfers = asJsonList(response.data));
+      if (mounted && requestId == _transferRequest) {
+        setState(() => _transfers = asJsonList(response.data));
+      }
     } on DioException catch (error) {
-      if (mounted) _operationNotice(context, apiError(error));
+      if (mounted && requestId == _transferRequest) {
+        setState(() => _transfersError = apiError(error));
+      }
+    } finally {
+      if (mounted && requestId == _transferRequest) {
+        setState(() => _transfersLoading = false);
+      }
     }
+  }
+
+  void _filterTransfers() {
+    setState(() => _transferPage = 1);
+    _loadTransfers();
+  }
+
+  Future<void> _pickTransferDate(bool from) async {
+    final today = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final selected = await showDatePicker(
+      context: context,
+      initialDate: (from ? _transferFrom : _transferTo) ?? today,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2100),
+    );
+    if (selected == null || !mounted) return;
+    setState(() {
+      if (from) {
+        _transferFrom = selected;
+        if (_transferTo != null && _transferTo!.isBefore(selected)) {
+          _transferTo = selected;
+        }
+      } else {
+        _transferTo = selected;
+        if (_transferFrom != null && _transferFrom!.isAfter(selected)) {
+          _transferFrom = selected;
+        }
+      }
+    });
+    _filterTransfers();
+  }
+
+  void _quickTransferDates(int days) {
+    final now = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final today = DateTime(now.year, now.month, now.day);
+    setState(() {
+      _transferTo = today;
+      _transferFrom = days == 0
+          ? DateTime(today.year, today.month)
+          : today.subtract(Duration(days: days - 1));
+    });
+    _filterTransfers();
   }
 
   Future<void> _selectSource(String? value) async {
@@ -1600,49 +1679,232 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
 
   Widget _transfersView() => Column(
     children: [
-      Align(
-        alignment: Alignment.centerRight,
-        child: OutlinedButton.icon(
-          onPressed: _loadTransfers,
-          icon: const Icon(Icons.refresh),
-          label: const Text('Làm mới'),
+      ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 260),
+        child: SingleChildScrollView(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: 260,
+                child: TextField(
+                  controller: _transferSearch,
+                  decoration: const InputDecoration(
+                    labelText: 'Tìm mã phiếu, cửa hàng, hàng hóa',
+                    prefixIcon: Icon(Icons.search),
+                  ),
+                  onChanged: (_) {
+                    _transferDebounce?.cancel();
+                    _transferDebounce = Timer(
+                      const Duration(milliseconds: 350),
+                      _filterTransfers,
+                    );
+                  },
+                ),
+              ),
+              OutlinedButton(
+                onPressed: () => _pickTransferDate(true),
+                child: Text(
+                  'Từ ngày: ${_transferFrom == null ? 'Tất cả' : formatDateVn(_dateString(_transferFrom!))}',
+                ),
+              ),
+              OutlinedButton(
+                onPressed: () => _pickTransferDate(false),
+                child: Text(
+                  'Đến ngày: ${_transferTo == null ? 'Tất cả' : formatDateVn(_dateString(_transferTo!))}',
+                ),
+              ),
+              for (final option in [
+                (1, 'Hôm nay'),
+                (7, '7 ngày'),
+                (0, 'Tháng này'),
+              ])
+                TextButton(
+                  onPressed: () => _quickTransferDates(option.$1),
+                  child: Text(option.$2),
+                ),
+              SizedBox(
+                width: 150,
+                child: DropdownButtonFormField<String>(
+                  initialValue: _transferStatus,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Trạng thái'),
+                  items: [
+                    const DropdownMenuItem(value: null, child: Text('Tất cả')),
+                    for (final status in [
+                      'DRAFT',
+                      'PENDING',
+                      'POSTED',
+                      'CANCELLED',
+                      'APPROVED',
+                      'IN_TRANSIT',
+                      'RECEIVED',
+                    ])
+                      DropdownMenuItem(value: status, child: Text(status)),
+                  ],
+                  onChanged: (value) {
+                    setState(() => _transferStatus = value);
+                    _filterTransfers();
+                  },
+                ),
+              ),
+              for (final sender in [true, false])
+                SizedBox(
+                  width: 200,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: sender
+                        ? _transferFromStore
+                        : _transferToStore,
+                    isExpanded: true,
+                    decoration: InputDecoration(
+                      labelText: sender ? 'Cửa hàng gửi' : 'Cửa hàng nhận',
+                    ),
+                    items: [
+                      const DropdownMenuItem(
+                        value: null,
+                        child: Text('Tất cả'),
+                      ),
+                      for (final store in _stores.where(
+                        (s) => s['is_warehouse'] != true,
+                      ))
+                        DropdownMenuItem(
+                          value: textOf(store, 'id'),
+                          child: Text(
+                            '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) {
+                      setState(() {
+                        if (sender) {
+                          _transferFromStore = value;
+                        } else {
+                          _transferToStore = value;
+                        }
+                      });
+                      _filterTransfers();
+                    },
+                  ),
+                ),
+              TextButton(
+                onPressed: () {
+                  _transferDebounce?.cancel();
+                  setState(() {
+                    _transferSearch.clear();
+                    _transferFrom = null;
+                    _transferTo = null;
+                    _transferStatus = null;
+                    _transferFromStore = null;
+                    _transferToStore = null;
+                  });
+                  _filterTransfers();
+                },
+                child: const Text('Xóa lọc'),
+              ),
+              IconButton(
+                tooltip: 'Làm mới',
+                onPressed: _loadTransfers,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
         ),
       ),
       Expanded(
-        child: _transfers.isEmpty
-            ? const Center(child: Text('Chưa có phiếu điều chuyển.'))
+        child: _transfersLoading
+            ? const Center(child: CircularProgressIndicator())
+            : _transfersError != null
+            ? LoadError(message: _transfersError!, onRetry: _loadTransfers)
+            : _transfers.isEmpty
+            ? const Center(child: Text('Không có phiếu điều chuyển phù hợp.'))
             : ListView(
                 children: [
                   for (final transfer in _transfers)
                     Card(
-                      child: ExpansionTile(
-                        title: Text(
-                          '${textOf(transfer, 'doc_no')} · ${textOf(transfer, 'status')}',
-                        ),
+                      child: ListTile(
+                        title: Text(textOf(transfer, 'doc_no')),
                         subtitle: Text(
-                          '${textOf(transfer, 'from_store_code')} → ${textOf(transfer, 'to_store_code')} · ${textOf(transfer, 'reason')}',
+                          '${textOf(transfer, 'from_store_code')} → ${textOf(transfer, 'to_store_code')} · '
+                          '${formatDateVn(textOf(transfer, 'posting_date', textOf(transfer, 'created_at')))} · '
+                          '${moneyOrDash(transfer, 'total_amount')} · ${asJsonList(transfer['items']).length} dòng',
                         ),
-                        children: [
-                          for (final item in asJsonList(transfer['items']))
-                            ListTile(
-                              title: Text(
-                                '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
-                              ),
-                              subtitle: Text(
-                                'Chuyển ${numberOf(item, 'qty')} ${textOf(item, 'note')}',
-                              ),
-                            ),
-                          _transferAction(transfer),
-                        ],
+                        trailing: StatusBadge(textOf(transfer, 'status')),
+                        onTap: () => _showTransferDetails(transfer),
                       ),
                     ),
                 ],
               ),
       ),
+      Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          TextButton(
+            onPressed: _transferPage > 1 && !_transfersLoading
+                ? () {
+                    setState(() => _transferPage--);
+                    _loadTransfers();
+                  }
+                : null,
+            child: const Text('Trang trước'),
+          ),
+          Text('Trang $_transferPage'),
+          TextButton(
+            onPressed: _transfers.length == 50 && !_transfersLoading
+                ? () {
+                    setState(() => _transferPage++);
+                    _loadTransfers();
+                  }
+                : null,
+            child: const Text('Trang sau'),
+          ),
+        ],
+      ),
     ],
   );
 
-  Widget _transferAction(Json transfer) {
+  void _showTransferDetails(Json transfer) {
+    showDialog<void>(
+      context: context,
+      builder: (context) => DetailDialog(
+        title: 'Phiếu ${textOf(transfer, 'doc_no')}',
+        status: textOf(transfer, 'status'),
+        metadata: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${textOf(transfer, 'from_store_code')} · ${textOf(transfer, 'from_store_name')} → ${textOf(transfer, 'to_store_code')} · ${textOf(transfer, 'to_store_name')}',
+            ),
+            Text(
+              'Ngày: ${formatDateVn(textOf(transfer, 'posting_date', textOf(transfer, 'created_at')))}',
+            ),
+            Text(textOf(transfer, 'reason')),
+            if (textOf(transfer, 'remarks').isNotEmpty)
+              Text(textOf(transfer, 'remarks')),
+            Text('Tổng: ${moneyOrDash(transfer, 'total_amount')}'),
+          ],
+        ),
+        children: [
+          for (final item in asJsonList(transfer['items']))
+            ListTile(
+              title: Text(
+                '${textOf(item, 'plu')} · ${textOf(item, 'product_name_snapshot', textOf(item, 'product_name'))}',
+              ),
+              subtitle: Text(textOf(item, 'note')),
+              trailing: Text(
+                '${numberOf(item, 'qty')} · ${moneyOrDash(item, 'line_total')}',
+                textAlign: TextAlign.right,
+              ),
+            ),
+          _transferAction(transfer, context),
+        ],
+      ),
+    );
+  }
+
+  Widget _transferAction(Json transfer, BuildContext dialogContext) {
     final role = ref.read(authControllerProvider).role;
     final ownStore = _sourceStoreId ?? '';
     final status = textOf(transfer, 'status');
@@ -1667,7 +1929,10 @@ class _StoresMapScreenState extends ConsumerState<StoresMapScreen> {
       child: Align(
         alignment: Alignment.centerRight,
         child: FilledButton(
-          onPressed: () => _advanceTransfer(transfer, next!),
+          onPressed: () {
+            Navigator.pop(dialogContext);
+            _advanceTransfer(transfer, next!);
+          },
           child: Text(label),
         ),
       ),
@@ -2230,33 +2495,32 @@ class _GoodsIssueScreenState extends ConsumerState<GoodsIssueScreen> {
   void _showIssue(Json issue) {
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(textOf(issue, 'doc_no')),
-        content: SizedBox(
-          width: 520,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final item in asJsonList(issue['items']))
-                  ListTile(
-                    dense: true,
-                    title: Text(
-                      '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
-                    ),
-                    trailing: Text(
-                      '${numberOf(item, 'qty')} ${textOf(item, 'uom')}',
-                    ),
-                  ),
-              ],
+      builder: (context) => DetailDialog(
+        title: 'Hủy hàng ${textOf(issue, 'doc_no')}',
+        status: textOf(issue, 'status'),
+        metadata: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${textOf(issue, 'store_code')} · ${textOf(issue, 'store_name')}',
             ),
-          ),
+            Text(formatDateVn(textOf(issue, 'issue_date'))),
+            Text(textOf(issue, 'remarks')),
+            Text('Tổng: ${money(numberOf(issue, 'total_amount'))}'),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Đóng'),
-          ),
+        children: [
+          for (final item in asJsonList(issue['items']))
+            ListTile(
+              dense: true,
+              title: Text(
+                '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
+              ),
+              trailing: Text(
+                '${numberOf(item, 'qty')} ${textOf(item, 'uom')}',
+                textAlign: TextAlign.right,
+              ),
+            ),
         ],
       ),
     );

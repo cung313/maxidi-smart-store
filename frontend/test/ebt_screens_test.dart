@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maxidi_frontend/core/api_client.dart';
 import 'package:maxidi_frontend/core/auth_controller.dart';
+import 'package:maxidi_frontend/core/detail_dialog.dart';
 import 'package:maxidi_frontend/screens/cash_register_screen.dart';
 import 'package:maxidi_frontend/screens/transfer_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,10 +19,14 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final api = ApiClient();
+    final requests = <Map<String, dynamic>>[];
     addTearDown(api.dispose);
     api.dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
+          if (options.path == '/api/transfers') {
+            requests.add(Map<String, dynamic>.from(options.queryParameters));
+          }
           final data = options.path.contains('/transfers')
               ? [
                   {
@@ -59,7 +64,23 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('00352194 · DRAFT'));
+    final search = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField &&
+          widget.decoration?.labelText == 'Tìm phiếu, cửa hàng, hàng hóa',
+    );
+    await tester.enterText(search, '150101');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(requests.last['q'], '150101');
+    await tester.tap(find.text('7 ngày'));
+    await tester.pumpAndSettle();
+    expect(requests.last['from_date'], isNotNull);
+    expect(requests.last['to_date'], isNotNull);
+    await tester.tap(find.text('Xóa lọc'));
+    await tester.pumpAndSettle();
+    expect(requests.last.containsKey('q'), isFalse);
+    await tester.tap(find.text('00352194'));
     await tester.pumpAndSettle();
     expect(find.text('Add'), findsOneWidget);
     expect(find.text('Update Draft'), findsNothing);
@@ -67,6 +88,45 @@ void main() {
     await tester.tap(find.text('Tạo phiếu'));
     await tester.pumpAndSettle();
     expect(find.text('Save As Draft'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('detail dialog stays readable on a narrow screen', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 750);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (_) => const DetailDialog(
+                  title: 'Biên bản kiểm kê tháng',
+                  status: 'POSTED',
+                  metadata: Text('Cửa hàng 2101'),
+                  children: [
+                    ListTile(
+                      title: Text('Sản phẩm'),
+                      trailing: StatusBadge('SHORTAGE', label: 'Lệch: -2'),
+                    ),
+                  ],
+                ),
+              ),
+              child: const Text('Mở'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Mở'));
+    await tester.pumpAndSettle();
+    expect(find.text('Cửa hàng 2101'), findsOneWidget);
+    expect(find.text('Lệch: -2'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

@@ -11,6 +11,8 @@ import { issueTokenPair } from "./auth";
 import { createCashRegisterRouter } from "./cash-register-routes";
 import { createSalesReportRouter, getDailyMetrics } from "./sales-report-routes";
 import { createTransferRouter } from "./transfer-routes";
+import { createMSRouter } from "./ms-routes";
+import { createAdminRouter } from "./admin-routes";
 
 const connectionString = process.env.TEST_PG_URL;
 const integration = connectionString ? describe : describe.skip;
@@ -57,6 +59,8 @@ integration("eBT transfer PostgreSQL integration", () => {
     );
     await sql("migrations/20261223_ebt_transfer_cash_register.sql");
     await sql("migrations/20261223_ebt_transfer_cash_register.sql");
+    await sql("migrations/20261224_order_delivery_and_transfer_filters.sql");
+    await sql("migrations/20261224_order_delivery_and_transfer_filters.sql");
     const stores = await database.query<{ id: string; store_code: string }>(
       "SELECT id, store_code FROM stores WHERE store_code IN ('2101', '2117')",
     );
@@ -94,13 +98,15 @@ integration("eBT transfer PostgreSQL integration", () => {
       req.principal = {
         id: isSender ? manager : receiver,
         storeId: isSender ? sender : recipient,
-        role: "MS",
+        role: req.header("X-Admin") === "true" ? "ADMIN" : "MS",
         sessionId: randomUUID(),
         tokenUse: "access",
       };
       next();
     });
     app.use("/transfers", createTransferRouter(database));
+    app.use("/ms", createMSRouter(database));
+    app.use("/admin", createAdminRouter(database));
     app.use(errorHandler);
     securedApp = express();
     securedApp.use(express.json());
@@ -115,7 +121,7 @@ integration("eBT transfer PostgreSQL integration", () => {
       await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
       await admin.end();
     }
-  });
+  }, 120_000);
 
   it("reruns migration without duplicating the complete sample draft", async () => {
     const sample = await database.query(
@@ -124,6 +130,262 @@ integration("eBT transfer PostgreSQL integration", () => {
        WHERE t.doc_no = '00352194' GROUP BY t.id`,
     );
     expect(sample.rows[0]).toMatchObject({ total_amount: "1553100.00", count: 10 });
+  });
+
+  it("keeps old-schema lists and receiving operational, then enables automatic delivery after migration", async () => {
+    const legacySchema = `delivery_legacy_${randomUUID().replaceAll("-", "")}`;
+    await admin.query(`CREATE SCHEMA "${legacySchema}"`);
+    const legacy = new Pool({ connectionString, options: `-c search_path=${legacySchema},public` });
+    try {
+      const sql = async (name: string) => legacy.query(
+        await readFile(path.resolve(process.cwd(), "..", "database", name), "utf8"),
+      );
+      await sql("schema/01_schema.sql");
+      await sql("migrations/20261221_full_pos_map_weekly_sales.sql");
+      await sql("migrations/20261221_codes_accounts_barcodes.sql");
+      await sql("migrations/20261222_inventory_seed_and_erp_logic.sql");
+      await sql("migrations/20261222_sto_staff_hours_erp.sql");
+      await sql("migrations/20261223_ebt_transfer_cash_register.sql");
+      const store = randomUUID();
+      const user = randomUUID();
+      const productId = randomUUID();
+      await legacy.query("INSERT INTO stores (id,store_code,store_name) VALUES ($1,'LEGACY','Legacy store')", [store]);
+      await legacy.query("INSERT INTO users (id,store_id,username,email,password_hash,full_name,role) VALUES ($1,$2,'legacy','legacy@example.invalid','test','Legacy','MS')", [user, store]);
+      await legacy.query("INSERT INTO dispo_groups (dispo_code,name) VALUES ('LEG','Legacy')");
+      await legacy.query("INSERT INTO products (id,plu,dispo_code,name,uom,qty_per_uom) VALUES ($1,'LEGACY-PLU','LEG','Legacy product','EA',1)", [productId]);
+      await legacy.query("INSERT INTO store_shelf_inventory (store_id,product_id,current_qty) VALUES ($1,$2,3)", [store, productId]);
+      const legacyApp = express();
+      legacyApp.use(express.json());
+      legacyApp.use((req, _res, next) => {
+        req.principal = { id: user, storeId: store, role: req.header("X-Admin") ? "ADMIN" : "MS",
+          sessionId: randomUUID(), tokenUse: "access" };
+        next();
+      });
+      legacyApp.use("/ms", createMSRouter(legacy));
+      legacyApp.use("/admin", createAdminRouter(legacy));
+      legacyApp.use(errorHandler);
+      const insertOrder = async (code: string) => {
+        const inserted = await legacy.query<{ id: string }>(
+          `INSERT INTO warehouse_orders (po_code,store_id,created_by,status,expected_delivery_date)
+           VALUES ($1,$2,$3,'IN_TRANSIT',(NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - 1) RETURNING id`,
+          [code, store, user],
+        );
+        const id = inserted.rows[0]!.id;
+        await legacy.query(`INSERT INTO warehouse_order_items
+          (wh_order_id,product_id,ordered_uom_qty,qty_per_uom_snapshot,expected_retail_qty)
+          VALUES ($1,$2,5,1,5)`, [id, productId]);
+        return id;
+      };
+      const oldOrder = await insertOrder("LEGACY-BEFORE");
+      const oldList = await request(legacyApp).get("/ms/warehouse-orders");
+      expect(oldList.status).toBe(200);
+      expect(oldList.headers["x-maxidi-delivery-automation"]).toBe("migration-required");
+      expect(oldList.body[0].status).toBe("IN_TRANSIT");
+      const oldDetail = await request(legacyApp).get(`/admin/warehouse-orders/${oldOrder}`).set("X-Admin", "true");
+      expect(oldDetail.status).toBe(200);
+      expect(oldDetail.headers["x-maxidi-delivery-automation"]).toBe("migration-required");
+      const unsupported = await request(legacyApp).get("/ms/warehouse-orders").query({ status: "DELIVERED" });
+      expect(unsupported.status).toBe(503);
+      expect(unsupported.body.code).toBe("MIGRATION_REQUIRED");
+      const receive = (id: string) => request(legacyApp).post(`/ms/warehouse-orders/${id}/receive`)
+        .send({ items: [{ product_id: productId, received_qty: 5, damaged_qty: 0 }] });
+      await legacy.query(`ALTER TABLE warehouse_orders DROP CONSTRAINT warehouse_orders_status_check;
+        ALTER TABLE warehouse_orders ADD CONSTRAINT warehouse_orders_status_check
+        CHECK (status IN ('IN_TRANSIT', 'DELIVERED', 'RECEIVED_OK', 'RECEIVED_ISSUE'))`);
+      const ambiguous = await insertOrder("LEGACY-AMBIGUOUS");
+      await legacy.query("UPDATE warehouse_orders SET status='DELIVERED' WHERE id=$1", [ambiguous]);
+      const blockedReceipt = await receive(ambiguous);
+      expect(blockedReceipt.status).toBe(409);
+      expect(blockedReceipt.body.code).toBe("MIGRATION_REQUIRED");
+      const oldForecast = await request(legacyApp).post("/ms/forecast").send({ product_ids: [productId] });
+      expect(oldForecast.status).toBe(200);
+      expect(Number(oldForecast.body[0].in_transit_qty)).toBe(5);
+      const migrationSql = await readFile(path.resolve(process.cwd(), "..", "database",
+        "migrations/20261224_order_delivery_and_transfer_filters.sql"), "utf8");
+      const migrationClient = await legacy.connect();
+      try {
+        await expect(migrationClient.query(migrationSql)).rejects.toThrow("Legacy DELIVERED orders");
+        await migrationClient.query("ROLLBACK");
+      } finally {
+        migrationClient.release();
+      }
+      await legacy.query("DELETE FROM warehouse_order_items WHERE wh_order_id=$1", [ambiguous]);
+      await legacy.query("DELETE FROM warehouse_orders WHERE id=$1", [ambiguous]);
+      await legacy.query("ALTER TABLE warehouse_orders ADD COLUMN delivered_at timestamp");
+      const wrongTypeClient = await legacy.connect();
+      try {
+        await expect(wrongTypeClient.query(migrationSql)).rejects.toThrow("delivered_at must be timestamptz");
+        await wrongTypeClient.query("ROLLBACK");
+      } finally {
+        wrongTypeClient.release();
+      }
+      await legacy.query("ALTER TABLE warehouse_orders DROP COLUMN delivered_at");
+      expect((await receive(oldOrder)).status).toBe(200);
+      expect((await receive(oldOrder)).status).toBe(409);
+      const newOrder = await insertOrder("LEGACY-AFTER");
+      await sql("migrations/20261224_order_delivery_and_transfer_filters.sql");
+      await sql("migrations/20261224_order_delivery_and_transfer_filters.sql");
+      const newList = await request(legacyApp).get("/ms/warehouse-orders").query({ status: "DELIVERED" });
+      expect(newList.status).toBe(200);
+      expect(newList.headers["x-maxidi-delivery-automation"]).toBe("active");
+      expect(newList.body.map((row: { id: string }) => row.id)).toContain(newOrder);
+      const newForecast = await request(legacyApp).post("/ms/forecast").send({ product_ids: [productId] });
+      expect(newForecast.status).toBe(200);
+      expect(Number(newForecast.body[0].in_transit_qty)).toBe(5);
+      const receipts = await Promise.all([receive(newOrder), receive(newOrder)]);
+      expect(receipts.map((result) => result.status).sort()).toEqual([200, 409]);
+      const stock = await legacy.query("SELECT current_qty FROM store_shelf_inventory WHERE store_id=$1 AND product_id=$2", [store, productId]);
+      expect(stock.rows[0].current_qty).toBe("13.00");
+    } finally {
+      await legacy.end();
+      await admin.query(`DROP SCHEMA IF EXISTS "${legacySchema}" CASCADE`);
+    }
+  }, 120_000);
+
+  it("auto-delivers only overdue orders and preserves receipt and stock idempotency", async () => {
+    const item = randomUUID();
+    await database.query(
+      `INSERT INTO products (id, plu, dispo_code, name, uom, qty_per_uom)
+       VALUES ($1, 'DELIVERY-TEST', 'TEST', 'Delivery test', 'EA', 1)`, [item],
+    );
+    await database.query(
+      "INSERT INTO store_shelf_inventory (store_id, product_id, current_qty) VALUES ($1, $2, 3)",
+      [sender, item],
+    );
+    const orders = await database.query<{ id: string; po_code: string }>(
+      `INSERT INTO warehouse_orders (po_code, store_id, created_by, status, expected_delivery_date)
+       SELECT x.code, $1, $2, x.status, (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date + x.days
+       FROM (VALUES ('OVERDUE-TEST','IN_TRANSIT',-1), ('TODAY-TEST','IN_TRANSIT',0),
+                    ('FUTURE-TEST','IN_TRANSIT',1), ('CANCEL-TEST','CANCELLED',-1),
+                    ('PENDING-TEST','PENDING',-1), ('SENT-TEST','SENT_TO_WH',-1),
+                    ('CLOSED-TEST','CLOSED',-1), ('COMPLETE-TEST','COMPLETED',-1)) AS x(code,status,days)
+       RETURNING id, po_code`, [sender, manager],
+    );
+    const overdue = orders.rows.find((row) => row.po_code === "OVERDUE-TEST")!.id;
+    await database.query(
+      `INSERT INTO warehouse_order_items
+       (wh_order_id, product_id, ordered_uom_qty, qty_per_uom_snapshot, expected_retail_qty)
+       VALUES ($1, $2, 5, 1, 5)`, [overdue, item],
+    );
+    const otherOrder = await database.query<{ id: string }>(
+      `INSERT INTO warehouse_orders (po_code, store_id, created_by, status, expected_delivery_date)
+       VALUES ('OTHER-STORE-TEST', $1, $2, 'IN_TRANSIT',
+               (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - 1) RETURNING id`,
+      [recipient, receiver],
+    );
+    const listing = await request(app).get("/ms/warehouse-orders").set("X-Store", "sender")
+      .query({ status: "DELIVERED" });
+    expect(listing.status).toBe(200);
+    expect(listing.body.some((row: { id: string }) => row.id === overdue)).toBe(true);
+    const otherBefore = await database.query("SELECT status FROM warehouse_orders WHERE id=$1", [otherOrder.rows[0]!.id]);
+    expect(otherBefore.rows[0].status).toBe("IN_TRANSIT");
+    const detail = await request(app).get(`/admin/warehouse-orders/${overdue}`).set("X-Admin", "true");
+    expect(detail.status).toBe(200);
+    expect(detail.body.status).toBe("DELIVERED");
+    const otherAfter = await database.query("SELECT status FROM warehouse_orders WHERE id=$1", [otherOrder.rows[0]!.id]);
+    expect(otherAfter.rows[0].status).toBe("DELIVERED");
+    const states = await database.query(
+      "SELECT po_code, status, delivered_at FROM warehouse_orders WHERE id = ANY($1::uuid[])",
+      [orders.rows.map((row) => row.id)],
+    );
+    expect(states.rows.find((row) => row.po_code === "OVERDUE-TEST")).toMatchObject({ status: "DELIVERED", delivered_at: expect.any(Date) });
+    expect(states.rows.find((row) => row.po_code === "TODAY-TEST").status).toBe("IN_TRANSIT");
+    expect(states.rows.find((row) => row.po_code === "FUTURE-TEST").status).toBe("IN_TRANSIT");
+    expect(states.rows.find((row) => row.po_code === "CANCEL-TEST").status).toBe("CANCELLED");
+    expect(states.rows.find((row) => row.po_code === "PENDING-TEST").status).toBe("DELIVERED");
+    expect(states.rows.find((row) => row.po_code === "SENT-TEST").status).toBe("DELIVERED");
+    expect(states.rows.find((row) => row.po_code === "CLOSED-TEST").status).toBe("CLOSED");
+    expect(states.rows.find((row) => row.po_code === "COMPLETE-TEST").status).toBe("COMPLETED");
+    const deliveryTime = await database.query(
+      `SELECT (delivered_at AT TIME ZONE 'Asia/Ho_Chi_Minh') =
+              expected_delivery_date::timestamp + interval '1 day' - interval '1 microsecond' AS matches
+       FROM warehouse_orders WHERE id = $1`, [overdue],
+    );
+    expect(deliveryTime.rows[0].matches).toBe(true);
+    const transit = () => database.query("SELECT in_transit_qty, current_qty FROM v_store_shelf_status WHERE store_id=$1 AND product_id=$2", [sender, item]);
+    expect((await transit()).rows[0]).toMatchObject({ in_transit_qty: "5.00", current_qty: "3.00" });
+    const forecast = () => request(app).post("/ms/forecast").set("X-Store", "sender").send({ product_ids: [item] });
+    const beforeForecast = await forecast();
+    expect(beforeForecast.status).toBe(200);
+    expect(beforeForecast.body[0].in_transit_qty).toBe("5.00");
+    const receipt = () => request(app).post(`/ms/warehouse-orders/${overdue}/receive`).set("X-Store", "sender")
+      .send({ items: [{ product_id: item, received_qty: 5, damaged_qty: 0 }] });
+    const outcomes = await Promise.all([receipt(), receipt()]);
+    expect(outcomes.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect((await transit()).rows[0]).toMatchObject({ in_transit_qty: "0.00", current_qty: "8.00" });
+    const afterForecast = await forecast();
+    expect(afterForecast.status).toBe(200);
+    expect(afterForecast.body[0].in_transit_qty).toBe("0.00");
+    const history = await database.query("SELECT COUNT(*)::int AS count FROM inventory_history WHERE reference_id=$1", [overdue]);
+    expect(history.rows[0].count).toBe(1);
+  });
+
+  it("refuses ambiguous legacy partial receipt quantities without changing stock", async () => {
+    const item = randomUUID();
+    const order = randomUUID();
+    await database.query("INSERT INTO products (id, plu, dispo_code, name, uom, qty_per_uom) VALUES ($1,'LEGACY-RECEIPT','TEST','Legacy','EA',1)", [item]);
+    await database.query("INSERT INTO warehouse_orders (id, po_code, store_id, created_by, status, expected_delivery_date) VALUES ($1,'LEGACY-ORDER',$2,$3,'DELIVERED',CURRENT_DATE)", [order, sender, manager]);
+    await database.query(`INSERT INTO warehouse_order_items
+      (wh_order_id, product_id, ordered_uom_qty, qty_per_uom_snapshot, expected_retail_qty, actual_received_retail_qty)
+      VALUES ($1,$2,5,1,5,2)`, [order, item]);
+    const result = await request(app).post(`/ms/warehouse-orders/${order}/receive`).set("X-Store", "sender")
+      .send({ items: [{ product_id: item, received_qty: 5, damaged_qty: 0 }] });
+    expect(result.status).toBe(409);
+    const history = await database.query("SELECT COUNT(*)::int AS count FROM inventory_history WHERE reference_id=$1", [order]);
+    expect(history.rows[0].count).toBe(0);
+    const row = await database.query("SELECT status, received_at FROM warehouse_orders WHERE id=$1", [order]);
+    expect(row.rows[0]).toMatchObject({ status: "DELIVERED", received_at: null });
+  });
+
+  it("filters transfer documents by search, inclusive dates, status and store without leaking scope", async () => {
+    const body = {
+      to_store_id: recipient, posting_date: "2026-12-24", document_date: "2026-12-24",
+      remarks: "unique filter note 100%_test",
+      items: [{ product_id: product, qty: 1, unit_price: 100 }],
+    };
+    const created = await request(app).post("/transfers/drafts").set("X-Store", "sender").send(body);
+    expect(created.status).toBe(201);
+    const id = created.body.id;
+    for (const q of [created.body.doc_no, "unique filter note", "TEST-TRANSFER", "Test product", "2117"]) {
+      const result = await request(app).get("/transfers").set("X-Store", "sender")
+        .query({ q, from_date: "2026-12-24", to_date: "2026-12-24", status: "DRAFT",
+          from_store_id: sender, to_store_id: recipient, page: 1, limit: 1 });
+      expect(result.status).toBe(200);
+      expect(result.body.map((row: { id: string }) => row.id)).toEqual([id]);
+    }
+    const outside = await request(app).get("/transfers").set("X-Store", "sender")
+      .query({ q: "unique filter note", to_date: "2026-12-23" });
+    expect(outside.body).toEqual([]);
+    const wrongStatus = await request(app).get("/transfers").set("X-Store", "sender")
+      .query({ q: "unique filter note", status: "POSTED" });
+    expect(wrongStatus.body).toEqual([]);
+    const literalWildcard = await request(app).get("/transfers").set("X-Store", "sender")
+      .query({ q: "%_" });
+    expect(literalWildcard.body.map((row: { id: string }) => row.id)).toEqual([id]);
+    const injection = await request(app).get("/transfers").set("X-Store", "sender")
+      .query({ q: "' OR TRUE --" });
+    expect(injection.body).toEqual([]);
+    const badRange = await request(app).get("/transfers").set("X-Store", "sender")
+      .query({ from_date: "2026-12-25", to_date: "2026-12-24" });
+    expect(badRange.status).toBe(400);
+    const unauthorized = await request(app).get("/transfers").set("X-Store", "receiver")
+      .query({ store_id: sender });
+    expect(unauthorized.status).toBe(403);
+  });
+
+  it("uses Vietnam calendar dates for legacy transfers with no posting date", async () => {
+    await database.query(
+      `INSERT INTO store_transfers (doc_no, from_store_id, to_store_id, status, created_at)
+       VALUES ('TZ-OUTSIDE', $1, $2, 'PENDING', '2026-12-23 16:59:59.999999+00'),
+              ('TZ-START', $1, $2, 'PENDING', '2026-12-23 17:00:00+00'),
+              ('TZ-END', $1, $2, 'PENDING', '2026-12-24 16:59:59.999999+00'),
+              ('TZ-NEXT', $1, $2, 'PENDING', '2026-12-24 17:00:00+00')`,
+      [sender, recipient],
+    );
+    const result = await request(app).get("/transfers").set("X-Store", "sender")
+      .query({ q: "TZ-", from_date: "2026-12-24", to_date: "2026-12-24" });
+    expect(result.status).toBe(200);
+    expect(result.body.map((row: { doc_no: string }) => row.doc_no).sort()).toEqual(["TZ-END", "TZ-START"]);
   });
 
   it("stops a store-code collision without modifying either store", async () => {

@@ -6,7 +6,7 @@ import { inTransaction } from "./db";
 import { requireMS } from "./auth";
 import { HttpError } from "./errors";
 import { createAiShelfAuditRouter } from "./ai-shelf-audit";
-import { calculateForecast, calculateWeightedEan, createSale, receiveWarehouseOrder } from "./services";
+import { autoDeliverWarehouseOrders, calculateForecast, calculateWeightedEan, createSale, deliveryMigrationReady, receiveWarehouseOrder } from "./services";
 import { dateSchema, parse, uuidSchema } from "./validation";
 import { getRevenueMetrics } from "./sales-report-routes";
 
@@ -291,6 +291,7 @@ export function createMSRouter(database: Database) {
 
   router.post("/forecast", async (request, response) => {
     const body = parse(forecastSchema, request.body ?? {});
+    const deliveryReady = await deliveryMigrationReady(database);
     const result = await database.query<{
       store_id: string; product_id: string; plu: string; name: string; dispo_code: string; uom: string;
       current_qty: string; in_transit_qty: string; min_qty: string; max_qty: string;
@@ -311,7 +312,9 @@ export function createMSRouter(database: Database) {
          FROM warehouse_orders AS wh_order
          JOIN warehouse_order_items AS wh_item ON wh_item.wh_order_id = wh_order.id
          WHERE wh_order.store_id = $1
-           AND wh_order.status IN ('SENT_TO_WH', 'IN_TRANSIT')
+           AND wh_order.received_at IS NULL
+           AND (wh_order.status IN ('SENT_TO_WH', 'IN_TRANSIT')
+             OR ($3::BOOLEAN AND wh_order.status IN ('SHIPPING', 'DELIVERED')))
            AND ($2::UUID[] IS NULL OR wh_item.product_id = ANY($2::UUID[]))
          GROUP BY wh_order.store_id, wh_item.product_id
        )
@@ -330,7 +333,7 @@ export function createMSRouter(database: Database) {
        WHERE stock.store_id = $1 AND product.is_active = TRUE
          AND ($2::UUID[] IS NULL OR product.id = ANY($2::UUID[]))
        ORDER BY product.dispo_code, product.name`,
-      [request.principal!.storeId, body.product_ids ?? null],
+      [request.principal!.storeId, body.product_ids ?? null, deliveryReady],
     );
     const forecasts = result.rows.map((row) => {
       const values = {
@@ -479,6 +482,11 @@ export function createMSRouter(database: Database) {
 
   router.get("/warehouse-orders", async (request, response) => {
     const status = optionalString(request.query.status);
+    const deliveryReady = await autoDeliverWarehouseOrders(database, request.principal!.storeId);
+    response.set("X-Maxidi-Delivery-Automation", deliveryReady ? "active" : "migration-required");
+    if (!deliveryReady && status === "DELIVERED") {
+      throw new HttpError(503, "Tự cập nhật trạng thái giao hàng chưa khả dụng: cần áp dụng migration 20261224_order_delivery_and_transfer_filters.sql", "MIGRATION_REQUIRED");
+    }
     const result = await database.query(
       `SELECT order_row.*, COUNT(item.id)::INT AS item_count,
               SUM(item.expected_retail_qty)::NUMERIC(14,2) AS expected_retail_qty,
@@ -494,6 +502,8 @@ export function createMSRouter(database: Database) {
 
   router.get("/warehouse-orders/:orderId", async (request, response) => {
     const orderId = parse(uuidSchema, request.params.orderId);
+    response.set("X-Maxidi-Delivery-Automation",
+      await autoDeliverWarehouseOrders(database, request.principal!.storeId) ? "active" : "migration-required");
     const order = await database.query(
       `SELECT * FROM warehouse_orders WHERE id = $1 AND store_id = $2`,
       [orderId, request.principal!.storeId],

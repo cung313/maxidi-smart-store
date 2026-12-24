@@ -25,6 +25,7 @@ export function createApp(database: Database) {
   app.use(cors({
     origin: origins.includes("*") ? true : origins,
     credentials: true,
+    exposedHeaders: ["X-Maxidi-Delivery-Automation"],
   }));
   app.use(express.json({ limit: "4mb" }));
 

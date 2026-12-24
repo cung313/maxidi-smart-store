@@ -24,6 +24,14 @@ String textOf(Json json, String key, [String fallback = '']) =>
 String money(double value) =>
     '${value.round().toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (match) => '.')} ₫';
 
+String moneyOrDash(Json json, String key) {
+  final value = json[key];
+  final parsed = value is num
+      ? value.toDouble()
+      : double.tryParse(value?.toString() ?? '');
+  return parsed == null ? '—' : money(parsed);
+}
+
 double qtyPerUom(Json json) {
   final quantity = numberOf(json, 'qty_per_uom', 1);
   return quantity > 0 ? quantity : 1;
@@ -37,7 +45,8 @@ String formatDateTimeVn(String value) =>
 String warehouseStatusVn(String status) => switch (status) {
   'PENDING' => 'Chờ duyệt',
   'APPROVED' => 'Đã duyệt',
-  'SENT_TO_WH' || 'IN_TRANSIT' => 'Đang giao',
+  'SENT_TO_WH' || 'IN_TRANSIT' || 'SHIPPING' => 'Đang giao',
+  'DELIVERED' || 'CLOSED' || 'COMPLETED' => 'Đã giao',
   'RECEIVED_OK' || 'RECEIVED_ISSUE' || 'RECEIVED' => 'Đã nhận',
   'REJECTED' => 'Từ chối',
   'CANCELLED' => 'Đã hủy',

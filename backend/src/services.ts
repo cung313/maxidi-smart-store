@@ -107,19 +107,63 @@ export function calculateWeightedEan(code: string): { plu: string; qty: number }
 
 export async function lockWarehouseOrder(client: DbClient, storeId: string, orderId: string) {
   const order = await client.query<{
-    id: string; po_code: string; status: string; store_id: string;
+    id: string; po_code: string; status: string; store_id: string; received_at: Date | null;
   }>(
-    `SELECT id, po_code, status, store_id
+    `SELECT id, po_code, status, store_id, received_at
      FROM warehouse_orders
      WHERE id = $1 AND store_id = $2
      FOR UPDATE`,
     [orderId, storeId],
   );
   if (!order.rows[0]) throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
-  if (!["SENT_TO_WH", "IN_TRANSIT"].includes(order.rows[0].status)) {
+  if (order.rows[0].received_at || !["SENT_TO_WH", "IN_TRANSIT", "SHIPPING", "DELIVERED"].includes(order.rows[0].status)) {
     throw new HttpError(409, "Warehouse order is not in transit", "INVALID_ORDER_STATE");
   }
+  if (order.rows[0].status === "DELIVERED" && !await deliveryMigrationReady(client)) {
+    throw new HttpError(409, "Delivered order requires migration and legacy receipt review", "MIGRATION_REQUIRED");
+  }
   return order.rows[0];
+}
+
+let deliveryMigrationWarningLogged = false;
+
+export async function deliveryMigrationReady(database: Pick<Database, "query">): Promise<boolean> {
+  const migration = await database.query<{ ready: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_constraint AS constraint_row
+       JOIN pg_attribute AS column_row
+         ON column_row.attrelid = constraint_row.conrelid
+        AND column_row.attname = 'delivered_at' AND NOT column_row.attisdropped
+        AND column_row.atttypid = 'timestamptz'::regtype
+       WHERE constraint_row.conrelid = to_regclass('warehouse_orders')
+         AND constraint_row.conname = 'warehouse_orders_status_check'
+         AND obj_description(constraint_row.oid, 'pg_constraint') = 'maxidi:warehouse_delivery_v1'
+     ) AS ready`,
+  );
+  return migration.rows[0]?.ready === true;
+}
+
+export async function autoDeliverWarehouseOrders(database: Pick<Database, "query">, storeId?: string | null): Promise<boolean> {
+  if (!await deliveryMigrationReady(database)) {
+    if (!deliveryMigrationWarningLogged) {
+      console.warn("Warehouse automatic delivery disabled: migration 20261224_order_delivery_and_transfer_filters.sql is required");
+      deliveryMigrationWarningLogged = true;
+    }
+    return false;
+  }
+  deliveryMigrationWarningLogged = false;
+  await database.query(
+    `UPDATE warehouse_orders
+     SET status = 'DELIVERED',
+         delivered_at = COALESCE(delivered_at, ((expected_delivery_date + 1)::timestamp
+           AT TIME ZONE 'Asia/Ho_Chi_Minh') - INTERVAL '1 microsecond')
+     WHERE status IN ('PENDING', 'SENT_TO_WH', 'IN_TRANSIT', 'SHIPPING')
+       AND received_at IS NULL
+       AND expected_delivery_date < (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+       AND ($1::uuid IS NULL OR store_id = $1)`,
+    [storeId ?? null],
+  );
+  return true;
 }
 
 export async function receiveWarehouseOrder(
@@ -143,6 +187,9 @@ export async function receiveWarehouseOrder(
        ORDER BY product_id FOR UPDATE`,
       [order.id],
     );
+    if (orderItems.rows.some((item) => Number(item.actual_received_retail_qty) !== 0)) {
+      throw new HttpError(409, "Warehouse order has existing receipt quantities and requires review", "RECEIPT_REQUIRES_REVIEW");
+    }
     const received = new Map(input.items.map((item) => [item.productId, item]));
     if (received.size !== orderItems.rowCount || orderItems.rows.some((item) => !received.has(item.product_id))) {
       throw new HttpError(400, "Provide one receipt result for every order line", "INVALID_RECEIPT");

@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/api_client.dart';
 import '../core/format.dart';
+import '../core/detail_dialog.dart';
 import '../core/widgets.dart';
 import 'warehouse_order_details.dart';
 
@@ -1517,7 +1518,7 @@ class _AdminOrderList extends ConsumerStatefulWidget {
 }
 
 class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
-  late Future<List<Json>> _orders;
+  late Future<WarehouseOrderListResult> _orders;
   final Set<String> _updating = {};
   String _status = '';
 
@@ -1527,12 +1528,15 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
     _orders = _load();
   }
 
-  Future<List<Json>> _load() async {
+  Future<WarehouseOrderListResult> _load() async {
     final response = await ref
         .read(apiClientProvider)
         .dio
         .get<List<dynamic>>('/api/admin/warehouse-orders');
-    return asJsonList(response.data);
+    return WarehouseOrderListResult(
+      asJsonList(response.data),
+      deliveryMigrationRequired(response),
+    );
   }
 
   void _reload() => setState(() => _orders = _load());
@@ -1595,7 +1599,7 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<Json>>(
+  Widget build(BuildContext context) => FutureBuilder<WarehouseOrderListResult>(
     future: _orders,
     builder: (context, snapshot) {
       if (snapshot.hasError) {
@@ -1607,6 +1611,8 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
       return ListView(
         padding: const EdgeInsets.all(18),
         children: [
+          if (snapshot.data!.migrationRequired)
+            const WarehouseDeliveryWarning(),
           DropdownButton<String>(
             value: _status,
             items: [
@@ -1618,12 +1624,16 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                 'PENDING',
                 'APPROVED',
                 'IN_TRANSIT',
+                'DELIVERED',
                 'RECEIVED_OK',
                 'REJECTED',
                 'CANCELLED',
               ])
                 DropdownMenuItem(
                   value: status,
+                  enabled:
+                      status != 'DELIVERED' ||
+                      !snapshot.data!.migrationRequired,
                   child: Text(warehouseStatusVn(status)),
                 ),
             ],
@@ -1642,7 +1652,7 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                 DataColumn(label: Text('Thao tác')),
               ],
               rows: [
-                for (final order in snapshot.data!.where(
+                for (final order in snapshot.data!.orders.where(
                   (row) =>
                       _status.isEmpty ||
                       textOf(row, 'status') == _status ||
@@ -1658,7 +1668,6 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                         '${textOf(order, 'store_code')} · ${textOf(order, 'store_name')}',
                         formatDateVn(textOf(order, 'order_date')),
                         formatDateVn(textOf(order, 'expected_delivery_date')),
-                        warehouseStatusVn(textOf(order, 'status')),
                       ])
                         DataCell(
                           Text(value),
@@ -1668,6 +1677,17 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                             '/api/admin/warehouse-orders/${textOf(order, 'id')}',
                           ),
                         ),
+                      DataCell(
+                        StatusBadge(
+                          textOf(order, 'status'),
+                          label: warehouseStatusVn(textOf(order, 'status')),
+                        ),
+                        onTap: () => showWarehouseOrderDetails(
+                          context,
+                          ref.read(apiClientProvider).dio,
+                          '/api/admin/warehouse-orders/${textOf(order, 'id')}',
+                        ),
+                      ),
                       DataCell(
                         const ['PENDING', 'APPROVED'].contains(order['status'])
                             ? Row(
@@ -1707,7 +1727,14 @@ class _AdminOrderListState extends ConsumerState<_AdminOrderList> {
                                   ),
                                 ],
                               )
-                            : const SizedBox.shrink(),
+                            : TextButton(
+                                onPressed: () => showWarehouseOrderDetails(
+                                  context,
+                                  ref.read(apiClientProvider).dio,
+                                  '/api/admin/warehouse-orders/${textOf(order, 'id')}',
+                                ),
+                                child: const Text('Xem'),
+                              ),
                       ),
                     ],
                   ),
@@ -1859,40 +1886,21 @@ class _ShortageDetailDialogState extends ConsumerState<_ShortageDetailDialog> {
   @override
   Widget build(BuildContext context) {
     final items = asJsonList(widget.report['items']);
-    return AlertDialog(
-      title: Text(
-        'Báo cáo ${textOf(widget.report, 'po_code')} · ${textOf(widget.report, 'status')}',
-      ),
-      content: SizedBox(
-        width: 560,
-        child: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (final item in items)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
-                  ),
-                  subtitle: Text(
-                    'Thiếu: ${numberOf(item, 'missing_qty')} · ${textOf(item, 'reason')}',
-                  ),
-                ),
-              TextField(
-                controller: _note,
-                maxLines: 3,
-                decoration: const InputDecoration(labelText: 'Ghi chú xử lý'),
-              ),
-            ],
+    return DetailDialog(
+      title: 'Báo cáo ${textOf(widget.report, 'po_code')}',
+      allowClose: !_busy,
+      status: textOf(widget.report, 'status'),
+      metadata: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${textOf(widget.report, 'store_code')} · ${textOf(widget.report, 'store_name')}',
           ),
-        ),
+          if (textOf(widget.report, 'note').isNotEmpty)
+            Text(textOf(widget.report, 'note')),
+        ],
       ),
       actions: [
-        TextButton(
-          onPressed: _busy ? null : () => Navigator.pop(context),
-          child: const Text('Đóng'),
-        ),
         FilledButton(
           onPressed: _busy ? null : _update,
           child: Text(
@@ -1900,6 +1908,24 @@ class _ShortageDetailDialogState extends ConsumerState<_ShortageDetailDialog> {
                 ? 'Mở lại báo cáo'
                 : 'Đánh dấu đã xử lý',
           ),
+        ),
+      ],
+      children: [
+        for (final item in items)
+          ListTile(
+            title: Text(
+              '${textOf(item, 'plu')} · ${textOf(item, 'product_name')}',
+            ),
+            subtitle: Text(textOf(item, 'reason')),
+            trailing: StatusBadge(
+              'SHORTAGE',
+              label: 'Thiếu: ${numberOf(item, 'missing_qty')}',
+            ),
+          ),
+        TextField(
+          controller: _note,
+          maxLines: 3,
+          decoration: const InputDecoration(labelText: 'Ghi chú xử lý'),
         ),
       ],
     );
