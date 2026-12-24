@@ -35,7 +35,7 @@ function fixture(user: Principal, reportStore = storeId) {
 }
 
 describe("shift shelf vision", () => {
-  afterEach(() => { delete process.env.GEMINI_API_KEY; vi.unstubAllGlobals(); });
+  afterEach(() => { delete process.env.GEMINI_API_KEY; delete process.env.GEMINI_MODEL; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
   it("parses plain or fenced JSON and enforces the configured target", () => {
     for (const text of [JSON.stringify(aiResult), `\`\`\`json\n${JSON.stringify(aiResult)}\n\`\`\``]) {
@@ -61,7 +61,8 @@ describe("shift shelf vision", () => {
     expect((await request(app).post("/api/shift-reports")).status).toBe(400);
     expect((await request(app).get(`/api/shift-reports/${reportId}/image`)).status).toBe(200);
     expect((await request(app).post(`/api/shift-reports/${reportId}/analyze`)).status).toBe(503);
-    expect(query.mock.calls.filter(([sql]) => sql.includes("cleanup_expired_shift_shelf_reports"))).toHaveLength(4);
+    expect((await request(app).post(`/api/shift-reports/${reportId}/create-order`)).status).toBe(400);
+    expect(query.mock.calls.filter(([sql]) => sql.includes("cleanup_expired_shift_shelf_reports"))).toHaveLength(5);
   });
 
   it("returns 503 without a Gemini key", async () => {
@@ -75,6 +76,9 @@ describe("shift shelf vision", () => {
   it("blocks POS from analysis", async () => {
     const { app } = fixture({ ...principal, role: "POS" });
     expect((await request(app).post(`/api/shift-reports/${reportId}/analyze`)).status).toBe(403);
+    expect((await request(app).post(`/api/shift-reports/${reportId}/create-order`)).status).toBe(403);
+    expect((await request(app).put("/api/planograms")).status).toBe(403);
+    expect((await request(app).delete(`/api/planograms/${reportId}`)).status).toBe(403);
   });
 
   it("blocks cross-store access", async () => {
@@ -114,6 +118,25 @@ describe("shift shelf vision", () => {
     const token = issueTokenPair({ id: principal.id, role: principal.role, store_id: storeId }, principal.sessionId).accessToken;
     expect((await request(app).post(`/api/shift-reports/${reportId}/analyze`)).status).toBe(401);
     expect((await request(app).post(`/api/shift-reports/${reportId}/analyze`).set("Authorization", `Bearer ${token}`)).status).toBe(403);
+  });
+
+  it("enforces POS ownership and manager-only actions with JWTs", async () => {
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes("FROM user_sessions")) return { rows: [{}], rowCount: 1 };
+      if (sql.includes("SELECT * FROM shift_shelf_reports")) return { rows: [{
+        id: reportId, store_id: storeId, uploaded_by: principal.id,
+        image_data: Buffer.from("image"), mime_type: "image/jpeg",
+      }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    const app = createApp({ query } as unknown as Database);
+    const tokenFor = (id: string) => issueTokenPair({ id, role: "POS", store_id: storeId }, reportId).accessToken;
+    const own = `Bearer ${tokenFor(principal.id)}`;
+    const other = `Bearer ${tokenFor(reportId)}`;
+    expect((await request(app).get(`/api/shift-reports/${reportId}/image`).set("Authorization", own)).status).toBe(200);
+    expect((await request(app).get(`/api/shift-reports/${reportId}/image`).set("Authorization", other)).status).toBe(403);
+    expect((await request(app).post(`/api/shift-reports/${reportId}/analyze`).set("Authorization", own)).status).toBe(403);
+    expect((await request(app).put("/api/planograms").set("Authorization", own)).status).toBe(403);
   });
 
   it("sends both images to Gemini and persists configured quantities with matched products", async () => {
@@ -160,6 +183,7 @@ describe("shift shelf vision", () => {
       if (sql.includes("SELECT * FROM shelf_planograms")) return { rows: [{ image_data: null }], rowCount: 1 };
       return { rows: [], rowCount: 0 };
     });
+
     const app = express();
     app.use((req, _res, next) => { req.principal = principal; next(); });
     app.use("/api", createShiftShelfVisionRouter({ query } as unknown as Database));
@@ -167,6 +191,27 @@ describe("shift shelf vision", () => {
     const response = await request(app).post(`/api/shift-reports/${reportId}/analyze`);
     expect(response.status).toBe(400);
     expect(response.body.error).toContain("tải ảnh mẫu");
+  });
+
+  it("does not log upstream errors that may contain the API key", async () => {
+    process.env.GEMINI_API_KEY = "test-key";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("test-key"); }));
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM shift_shelf_reports")) return { rows: [{
+        id: reportId, store_id: storeId, image_data: Buffer.from("report"), mime_type: "image/png",
+      }], rowCount: 1 };
+      if (sql.includes("SELECT * FROM shelf_planograms")) return { rows: [{
+        image_data: Buffer.from("reference"), mime_type: "image/png", target_config_json: targets,
+      }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    const app = express();
+    app.use((req, _res, next) => { req.principal = principal; next(); });
+    app.use("/api", createShiftShelfVisionRouter({ query } as unknown as Database));
+    app.use(errorHandler);
+    expect((await request(app).post(`/api/shift-reports/${reportId}/analyze`)).status).toBe(502);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("test-key");
   });
 
   it("rejects forged image content and accepts an image of exactly 4 MB", async () => {

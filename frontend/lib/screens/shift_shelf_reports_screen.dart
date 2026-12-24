@@ -188,7 +188,8 @@ class _ShiftShelfReportsScreenState
       context: context,
       builder: (_) => _ReportDialog(
         report: report,
-        plan: zone.isEmpty ? null : zone.first,
+        plan: _pos || zone.isEmpty ? null : zone.first,
+        viewOnly: _pos,
       ),
     );
     if (mounted) await _load();
@@ -326,7 +327,7 @@ class _ShiftShelfReportsScreenState
               title: Text(textOf(report, 'zone_code')),
               subtitle: Text('${textOf(report, 'shift_date').split('T').first} · ${textOf(report, 'analysis_status')}'),
               trailing: Text(_remaining(report)),
-              onTap: _pos ? null : () => _openReport(report),
+              onTap: () => _openReport(report),
             ),
           ),
       ],
@@ -548,9 +549,10 @@ class _PlanDialogState extends ConsumerState<_PlanDialog> {
 }
 
 class _ReportDialog extends ConsumerStatefulWidget {
-  const _ReportDialog({required this.report, required this.plan});
+  const _ReportDialog({required this.report, required this.plan, required this.viewOnly});
   final Json report;
   final Json? plan;
+  final bool viewOnly;
   @override
   ConsumerState<_ReportDialog> createState() => _ReportDialogState();
 }
@@ -660,14 +662,22 @@ class _ReportDialogState extends ConsumerState<_ReportDialog> {
     }
   }
 
-  Widget _photo(String label, Uint8List? bytes) => Column(children: [
-    Text(label, style: const TextStyle(fontWeight: FontWeight.bold)),
-    const SizedBox(height: 8),
-    if (bytes == null)
-      const SizedBox(height: 150, child: Center(child: Text('Chưa có ảnh')))
-    else
-      Image.memory(bytes, height: 200, fit: BoxFit.contain),
-  ]);
+  Widget _photo(String label, Uint8List? bytes) => Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: const Color(0xfff1f5f9),
+          border: Border.all(color: const Color(0xffcbd5e1)),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(children: [
+          Text(label, style: const TextStyle(color: Color(0xff0f172a), fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          if (bytes == null)
+            const SizedBox(height: 150, child: Center(child: Text('Chưa có ảnh')))
+          else
+            Image.memory(bytes, height: 200, fit: BoxFit.contain),
+        ]),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -675,24 +685,29 @@ class _ReportDialogState extends ConsumerState<_ReportDialog> {
     final fill = numberOf(_result, 'shelf_fill_percent').clamp(0, 100).toDouble();
     return AlertDialog(
       backgroundColor: Colors.white,
-      foregroundColor: Colors.black87,
+      titleTextStyle: Theme.of(context).textTheme.headlineSmall?.copyWith(color: const Color(0xff0f172a)),
+      contentTextStyle: Theme.of(context).textTheme.bodyMedium?.copyWith(color: const Color(0xff0f172a)),
       title: Text('Báo cáo ${textOf(widget.report, 'zone_code')}'),
       content: SizedBox(
         width: 1000,
         child: SingleChildScrollView(
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
-            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Expanded(child: _photo('Ảnh mẫu đầy kệ', _reference)),
-              const SizedBox(width: 12),
-              Expanded(child: _photo('Ảnh cuối ca', _reportImage)),
-            ]),
+            if (widget.viewOnly)
+              _photo('Ảnh cuối ca', _reportImage)
+            else
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(child: _photo('Ảnh mẫu đầy kệ', _reference)),
+                const SizedBox(width: 12),
+                Expanded(child: _photo('Ảnh cuối ca', _reportImage)),
+              ]),
             const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: FilledButton.icon(onPressed: _busy ? null : _analyze, icon: const Icon(Icons.auto_awesome), label: const Text('Phân tích AI')),
-            ),
+            if (!widget.viewOnly)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.icon(onPressed: _busy ? null : _analyze, icon: const Icon(Icons.auto_awesome), label: const Text('Phân tích AI')),
+              ),
             if (_busy) const LinearProgressIndicator(),
-            if (_result.isNotEmpty) ...[
+            if (!widget.viewOnly && _result.isNotEmpty) ...[
               Text(textOf(_result, 'summary')),
               const Text('Số tầng thiếu chỉ là gợi ý; kiểm tra đơn vị và số lượng trước khi đặt hàng.'),
               const SizedBox(height: 8),
@@ -743,7 +758,8 @@ class _ReportDialogState extends ConsumerState<_ReportDialog> {
       ),
       actions: [
         TextButton(onPressed: _busy ? null : () => Navigator.pop(context), child: const Text('Đóng')),
-        FilledButton(onPressed: _busy || _ordered || items.isEmpty ? null : _createOrder, child: const Text('Tạo đơn nhập hàng')),
+        if (!widget.viewOnly)
+          FilledButton(onPressed: _busy || _ordered || items.isEmpty ? null : _createOrder, child: const Text('Tạo đơn nhập hàng')),
       ],
     );
   }

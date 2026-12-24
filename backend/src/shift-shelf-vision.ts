@@ -268,13 +268,13 @@ export function createShiftShelfVisionRouter(database: Database) {
       res.json(result);
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      console.error("Shift shelf analysis failed", error instanceof Error ? error.message : "unknown error");
+      console.error("Shift shelf analysis failed");
       await database.query("UPDATE shift_shelf_reports SET analysis_status = 'FAILED', analysis_result_json = NULL, error_message = $2, analyzed_at = NOW() WHERE id = $1", [report.id, "Không thể phân tích ảnh bằng Gemini"]);
       throw new HttpError(502, "Không thể phân tích ảnh bằng Gemini; vui lòng thử lại", "GEMINI_ERROR");
     }
   });
 
-  router.post("/shift-reports/:id/create-order", async (req, res) => {
+  router.post("/shift-reports/:id/create-order", cleanup, async (req, res) => {
     manager(req);
     const report = await reportFor(database, req);
     const body = z.object({ items: z.array(z.object({ product_id: uuidSchema, ordered_uom_qty: z.number().int().positive().max(1_000_000) })).min(1).max(100) }).parse(req.body);

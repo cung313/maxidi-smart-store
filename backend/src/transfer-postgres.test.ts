@@ -13,6 +13,7 @@ import { createSalesReportRouter, getDailyMetrics } from "./sales-report-routes"
 import { createTransferRouter } from "./transfer-routes";
 import { createMSRouter } from "./ms-routes";
 import { createAdminRouter } from "./admin-routes";
+import { createApp } from "./app";
 
 const connectionString = process.env.TEST_PG_URL;
 const integration = connectionString ? describe : describe.skip;
@@ -584,6 +585,32 @@ integration("eBT transfer PostgreSQL integration", () => {
     await database.query("SELECT cleanup_expired_shift_shelf_reports()");
     const remaining = await database.query("SELECT id FROM shift_shelf_reports WHERE id = ANY($1::uuid[])", [reports.rows.map((row) => row.id)]);
     expect(remaining.rows.map((row) => row.id)).toEqual([reports.rows[1]!.id]);
+  });
+
+  it("creates a shelf report order using the real warehouse schema and store authorization", async () => {
+    const report = await database.query<{ id: string }>(
+      `INSERT INTO shift_shelf_reports
+       (store_id, zone_code, image_data, mime_type, uploaded_by, analysis_status, analysis_result_json)
+       VALUES ($1, 'TEST', decode('ffd8ff','hex'), 'image/jpeg', $2, 'ANALYZED', $3)
+       RETURNING id`,
+      [sender, manager, JSON.stringify({ items: [{ product_id: product }] })],
+    );
+    const url = `/api/shift-reports/${report.rows[0]!.id}/create-order`;
+    const body = { items: [{ product_id: product, ordered_uom_qty: 2 }] };
+    const fullApp = createApp(database);
+    expect((await request(fullApp).post(url).set("Authorization", `Bearer ${receiverToken}`).send(body)).status).toBe(403);
+    const response = await request(fullApp).post(url).set("Authorization", `Bearer ${senderToken}`).send(body);
+    expect(response.status).toBe(201);
+    const order = await database.query(
+      `SELECT o.store_id, o.status, i.ordered_uom_qty, i.qty_per_uom_snapshot, i.expected_retail_qty
+       FROM warehouse_orders o JOIN warehouse_order_items i ON i.wh_order_id = o.id WHERE o.id = $1`,
+      [response.body.id],
+    );
+    expect(order.rows[0]).toMatchObject({
+      store_id: sender, status: "PENDING", ordered_uom_qty: 2,
+      qty_per_uom_snapshot: "10.00", expected_retail_qty: "20.00",
+    });
+    expect((await request(fullApp).post(url).set("Authorization", `Bearer ${senderToken}`).send(body)).status).toBe(409);
   });
 
   it("serializes concurrent draft updates and acceptance", async () => {
