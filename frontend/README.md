@@ -34,6 +34,11 @@ Tài khoản demo backend: `admin` hoặc `ms001`, mật khẩu `123456`.
   dự báo nhập hàng và các mặt hàng tồn thấp; đơn tạo từ gợi ý vẫn ở trạng thái
   `PENDING` để Admin duyệt. Admin có thể xem trước và chọn cửa hàng, nhưng không
   thể tạo đơn.
+- Tab **Báo cáo cuối ca (Gemini Vision)** dùng `GEMINI_API_KEY` trên backend;
+  POS có mục chụp và gửi ảnh riêng. MS/Admin thiết lập ảnh mẫu, định mức và
+  xem lại gợi ý trước khi tạo đơn. Tab YOLO tiếp tục dùng `CV_SERVICE_URL`.
+  Báo cáo hết hạn được dọn khi có request báo cáo tiếp theo, không phải lịch
+  chạy nền; nếu không có request, ảnh hết hạn vẫn còn trong cơ sở dữ liệu.
 - Camera barcode hoạt động trên Web/Android/iOS. Windows/Linux không có camera
   scanner từ plugin hiện tại; chọn ảnh kiểm kê được bật trên Web, Android, iOS
   và macOS.

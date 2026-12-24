@@ -61,6 +61,8 @@ integration("eBT transfer PostgreSQL integration", () => {
     await sql("migrations/20261223_ebt_transfer_cash_register.sql");
     await sql("migrations/20261224_order_delivery_and_transfer_filters.sql");
     await sql("migrations/20261224_order_delivery_and_transfer_filters.sql");
+    await sql("migrations/20261224_shift_shelf_vision.sql");
+    await sql("migrations/20261224_shift_shelf_vision.sql");
     const stores = await database.query<{ id: string; store_code: string }>(
       "SELECT id, store_code FROM stores WHERE store_code IN ('2101', '2117')",
     );
@@ -566,6 +568,22 @@ integration("eBT transfer PostgreSQL integration", () => {
     } finally {
       await database.query("ALTER TABLE inventory_history DROP CONSTRAINT ebt_test_failure");
     }
+  });
+
+  it("seeds planograms idempotently and removes only expired shelf reports", async () => {
+    const plans = await database.query("SELECT id, image_data FROM shelf_planograms WHERE store_id = $1", [sender]);
+    expect(plans.rows).toHaveLength(3);
+    expect(plans.rows.every((plan) => plan.image_data === null)).toBe(true);
+    const reports = await database.query<{ id: string }>(
+      `INSERT INTO shift_shelf_reports (store_id, zone_code, planogram_id, image_data, mime_type, uploaded_by, expires_at)
+       VALUES ($1, 'BEVERAGE_BAY_1', $2, decode('ffd8ff','hex'), 'image/jpeg', $3, NOW() - INTERVAL '1 second'),
+              ($1, 'BEVERAGE_BAY_1', $2, decode('ffd8ff','hex'), 'image/jpeg', $3, NOW() + INTERVAL '7 days')
+       RETURNING id`, [sender, plans.rows[0].id, manager],
+    );
+    await database.query("SELECT cleanup_expired_shift_shelf_reports()");
+    await database.query("SELECT cleanup_expired_shift_shelf_reports()");
+    const remaining = await database.query("SELECT id FROM shift_shelf_reports WHERE id = ANY($1::uuid[])", [reports.rows.map((row) => row.id)]);
+    expect(remaining.rows.map((row) => row.id)).toEqual([reports.rows[1]!.id]);
   });
 
   it("serializes concurrent draft updates and acceptance", async () => {

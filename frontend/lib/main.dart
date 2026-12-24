@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'core/auth_controller.dart';
 import 'screens/admin_screens.dart';
 import 'screens/ai_shelf_audit_screen.dart';
+import 'screens/shift_shelf_reports_screen.dart';
 import 'screens/auth_screens.dart';
 import 'screens/barcodes_screen.dart';
 import 'screens/ms_screens.dart';
@@ -53,7 +54,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         return home;
       }
       if (auth.role != 'ADMIN' && isAdminPath) return home;
-      if (auth.role == 'POS' && path != '/pos') return home;
+      if (auth.role == 'POS' && path != '/pos' && path != '/shift-shelf-report') return home;
       return null;
     },
     routes: [
@@ -92,7 +93,11 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/shelf-audit',
-            builder: (context, state) => const AiShelfAuditScreen(),
+            builder: (context, state) => const _ShelfAuditTabs(),
+          ),
+          GoRoute(
+            path: '/shift-shelf-report',
+            builder: (context, state) => const ShiftShelfReportsScreen(),
           ),
           GoRoute(
             path: '/sales-report',
@@ -149,6 +154,33 @@ final routerProvider = Provider<GoRouter>((ref) {
   ref.onDispose(router.dispose);
   return router;
 });
+
+class _ShelfAuditTabs extends StatelessWidget {
+  const _ShelfAuditTabs();
+
+  @override
+  Widget build(BuildContext context) => const DefaultTabController(
+    length: 2,
+    child: Column(
+      children: [
+        Material(
+          color: Colors.white,
+          child: TabBar(
+            isScrollable: true,
+            tabs: [
+              Tab(text: 'Báo cáo cuối ca (Gemini Vision)'),
+              Tab(text: 'Quét kệ YOLO11n (CV)'),
+            ],
+          ),
+        ),
+        Expanded(child: TabBarView(children: [
+          ShiftShelfReportsScreen(),
+          AiShelfAuditScreen(),
+        ])),
+      ],
+    ),
+  );
+}
 
 class MaxidiApp extends ConsumerWidget {
   const MaxidiApp({super.key});

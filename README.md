@@ -1,5 +1,19 @@
 # maxidi-smart-store
 
+## Báo cáo kệ cuối ca
+
+Áp dụng thủ công `database/migrations/20261224_shift_shelf_vision.sql` sau
+các migration hiện có; migration tạo ba cấu hình không có ảnh cho cửa hàng
+`2101` nếu cửa hàng tồn tại. Cấu hình `GEMINI_API_KEY` và tùy chọn
+`GEMINI_MODEL` (mặc định `gemini-2.5-flash`) trên backend; `CV_SERVICE_URL`
+vẫn phục vụ tab YOLO. Ảnh JPEG/PNG/WebP tối đa 4 MB được gửi tới Gemini khi
+quản lý chọn phân tích; cấu hình quyền và chính sách dữ liệu phù hợp trước khi dùng.
+
+Báo cáo hết hạn sau 7 ngày và không còn truy cập được. Việc xóa vật lý chỉ
+diễn ra khi endpoint danh sách, tải báo cáo, xem ảnh hoặc phân tích báo cáo
+được gọi; nếu không có request, ảnh hết hạn vẫn còn trong database cho đến
+lần gọi kế tiếp. Cơ chế này không bảo đảm xóa vật lý đúng thời điểm 7 ngày.
+
 ## eBT điều chuyển và két tiền
 
 Áp dụng `database/migrations/20261223_ebt_transfer_cash_register.sql` sau các

@@ -65,6 +65,7 @@ class PortalShell extends ConsumerWidget {
 
   static const _posItems = <_NavItem>[
     _NavItem('Bán hàng POS', '/pos', Icons.point_of_sale_outlined),
+    _NavItem('Báo cáo kệ cuối ca', '/shift-shelf-report', Icons.photo_camera_outlined),
   ];
 
   @override
@@ -87,11 +88,10 @@ class PortalShell extends ConsumerWidget {
                 ...items.take(3),
                 const _NavItem('Thêm', '/more', Icons.more_horiz),
               ];
-        final mobileIndex = selected >= 0 && selected < mobileItems.length - 1
-            ? selected
-            : auth.role == 'POS'
-            ? 0
-            : mobileItems.length - 1;
+        final mobileIndex = auth.role == 'POS'
+            ? (selected < 0 ? 0 : selected)
+            : selected >= 0 && selected < mobileItems.length - 1
+            ? selected : mobileItems.length - 1;
         return Scaffold(
           body: Row(
             children: [
@@ -190,7 +190,7 @@ class PortalShell extends ConsumerWidget {
               ),
             ],
           ),
-          bottomNavigationBar: wide || auth.role == 'POS'
+          bottomNavigationBar: wide
               ? null
               : NavigationBar(
                   indicatorColor: const Color(0xffe0f2fe),
@@ -335,5 +335,5 @@ const _navGroups = <_NavGroup>[
     '/admin/accounts',
     '/admin/catalog',
   }),
-  _NavGroup('AI THỊ GIÁC', {'/shelf-audit'}),
+  _NavGroup('AI THỊ GIÁC', {'/shelf-audit', '/shift-shelf-report'}),
 ];
