@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
 import type { Database } from "./db";
@@ -9,6 +8,7 @@ import { createAiShelfAuditRouter } from "./ai-shelf-audit";
 import { autoDeliverWarehouseOrders, calculateForecast, calculateWeightedEan, createSale, deliveryMigrationReady, receiveWarehouseOrder } from "./services";
 import { dateSchema, parse, uuidSchema } from "./validation";
 import { getRevenueMetrics } from "./sales-report-routes";
+import { insertWarehouseOrder } from "./warehouse-order";
 
 const saleSchema = z.object({
   payment_method: z.enum(["CASH", "VIETQR"]),
@@ -421,44 +421,7 @@ export function createMSRouter(database: Database) {
       throw new HttpError(400, "Một sản phẩm không được xuất hiện nhiều lần trong đơn", "VALIDATION_ERROR");
     }
     const order = await inTransaction(database, async (client) => {
-      const products = await client.query<{
-        id: string; qty_per_uom: string; lead_time_days: number;
-      }>(
-        `SELECT product.id, COALESCE(NULLIF(product.qty_per_uom, 0), 1) AS qty_per_uom,
-                CASE WHEN product.dispo_code = '19' THEN 4
-                     ELSE COALESCE(dispo.lead_time_days, 2) END AS lead_time_days
-         FROM products AS product
-         JOIN dispo_groups AS dispo ON dispo.dispo_code = product.dispo_code
-         WHERE product.id = ANY($1::UUID[]) AND product.is_active = TRUE
-         ORDER BY product.id`,
-        [productIds],
-      );
-      if (products.rowCount !== productIds.length) {
-        throw new HttpError(400, "Một hoặc nhiều sản phẩm không tồn tại hoặc đã ngừng hoạt động", "INVALID_ORDER");
-      }
-      const productById = new Map(products.rows.map((product) => [product.id, product]));
-      const leadTime = Math.max(...products.rows.map((product) => product.lead_time_days));
-      const poCode = `PO-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
-      const created = await client.query(
-        `INSERT INTO warehouse_orders
-           (po_code, store_id, created_by, status, order_date, expected_delivery_date, note)
-           VALUES ($1, $2, $3, 'PENDING', CURRENT_DATE, CURRENT_DATE + $4::INTEGER, $5)
-         RETURNING *`,
-        [poCode, request.principal!.storeId, request.principal!.id, leadTime, body.note ?? null],
-      );
-      const createdOrder = created.rows[0]!;
-      for (const item of body.items) {
-        const product = productById.get(item.product_id)!;
-        const retailQty = item.ordered_uom_qty * Number(product.qty_per_uom);
-        await client.query(
-          `INSERT INTO warehouse_order_items
-             (wh_order_id, product_id, ordered_uom_qty, qty_per_uom_snapshot,
-              expected_retail_qty, item_status)
-           VALUES ($1, $2, $3, $4, $5, 'PENDING')`,
-          [createdOrder.id, product.id, item.ordered_uom_qty, product.qty_per_uom, retailQty],
-        );
-      }
-      return createdOrder;
+      return insertWarehouseOrder(client, request.principal!.storeId!, request.principal!.id, body.items, body.note ?? null);
     }).catch((error: unknown) => {
       if (error instanceof HttpError) throw error;
       if (error && typeof error === "object" && "code" in error && typeof error.code === "string") {

@@ -16,6 +16,7 @@ import { createTransferRouter } from "./transfer-routes";
 import { createGoodsIssueRouter } from "./goods-issue-routes";
 import { createInventoryCheckRouter } from "./inventory-check-routes";
 import { createCashRegisterRouter } from "./cash-register-routes";
+import { createShiftShelfVisionRouter } from "./shift-shelf-vision";
 
 export function createApp(database: Database) {
   const app = express();
@@ -34,6 +35,8 @@ export function createApp(database: Database) {
     response.json({ status: "ok", database: "ok" });
   });
   app.use("/api/auth", createAuthRouter(database));
+  app.use(["/api/planograms", "/api/shift-reports"], requireAuth(database));
+  app.use("/api", createShiftShelfVisionRouter(database));
   app.use("/api/admin", requireAuth(database), createAdminRouter(database));
   app.use("/api/pos", requireAuth(database), createPosRouter(database));
   app.use("/api/stores", requireAuth(database), createStoreRouter(database));
