@@ -13,6 +13,8 @@ import 'screens/pos_screen.dart';
 import 'screens/portal.dart';
 import 'screens/reconciliation_screen.dart';
 import 'screens/store_operations_screens.dart';
+import 'screens/transfer_screen.dart';
+import 'screens/cash_register_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -73,6 +75,10 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const StoreCashRegisterScreen(),
           ),
           GoRoute(
+            path: '/cash-registers',
+            builder: (context, state) => const DailyCashRegisterScreen(),
+          ),
+          GoRoute(
             path: '/shelf',
             builder: (context, state) => const ShelfScreen(),
           ),
@@ -95,6 +101,10 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/stores-map',
             builder: (context, state) => const StoresMapScreen(),
+          ),
+          GoRoute(
+            path: '/transfers',
+            builder: (context, state) => const TransferScreen(),
           ),
           GoRoute(
             path: '/write-offs',

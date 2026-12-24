@@ -109,7 +109,7 @@ export function createStoreRouter(database: Database) {
                   - COALESCE(issues.amount, reg.write_off, 0) - COALESCE(refunds.amount, 0) AS amount
          FROM (
            SELECT register_date FROM store_cash_registers
-           WHERE store_id = store.id AND pos_terminal <> 'STAFF_HOURS'
+           WHERE store_id = store.id AND pos_terminal <> 'STAFF_HOURS' AND NOT is_ebt_daily
            UNION
            SELECT (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE
            FROM sales_orders WHERE store_id = store.id
@@ -127,7 +127,7 @@ export function createStoreRouter(database: Database) {
                     COALESCE(r.remarks = 'Imported daily report', FALSE) AS is_imported,
                     BOOL_OR(COALESCE(r.remarks = 'Imported daily report', FALSE)) OVER () AS has_import
              FROM store_cash_registers AS r
-             WHERE r.store_id = store.id AND r.register_date = days.register_date
+             WHERE r.store_id = store.id AND r.register_date = days.register_date AND NOT r.is_ebt_daily
            ) AS selected WHERE NOT has_import OR is_imported
          ) AS reg ON TRUE
          LEFT JOIN LATERAL (

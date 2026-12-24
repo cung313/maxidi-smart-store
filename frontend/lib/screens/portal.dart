@@ -13,9 +13,15 @@ class PortalShell extends ConsumerWidget {
     _NavItem('Doanh thu', '/dashboard', Icons.query_stats_outlined),
     _NavItem('Bán hàng POS', '/pos', Icons.point_of_sale_outlined),
     _NavItem('Kết ca & đối soát', '/reconciliation', Icons.fact_check_outlined),
+    _NavItem(
+      'Két tiền cửa hàng',
+      '/cash-registers',
+      Icons.account_balance_wallet_outlined,
+    ),
     _NavItem('Báo cáo bán hàng', '/sales-report', Icons.bar_chart_outlined),
     _NavItem('Tồn kệ ERP', '/shelf', Icons.inventory_2_outlined),
     _NavItem('Dự báo & đơn kho', '/inbound', Icons.local_shipping_outlined),
+    _NavItem('Điều chuyển', '/transfers', Icons.swap_horiz),
     _NavItem('Kiểm kê tháng & STO', '/audit', Icons.photo_camera_outlined),
     _NavItem(
       'Quét kệ AI & gợi ý nhập',
@@ -311,11 +317,13 @@ const _navGroups = <_NavGroup>[
   _NavGroup('BÁN HÀNG & ĐỐI SOÁT', {
     '/pos',
     '/reconciliation',
+    '/cash-registers',
     '/sales-report',
   }),
   _NavGroup('KHO & ĐẶT HÀNG', {
     '/shelf',
     '/inbound',
+    '/transfers',
     '/write-offs',
     '/audit',
     '/admin/orders',

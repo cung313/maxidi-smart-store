@@ -29,6 +29,97 @@ const statusSchema = z.object({
   status: z.enum(["APPROVED", "IN_TRANSIT", "RECEIVED"]),
 });
 
+const draftItemSchema = z.object({
+  product_id: uuidSchema,
+  qty: z.number().finite().positive().max(1_000_000)
+    .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 0.000001, "qty supports at most two decimal places"),
+  unit_price: z.number().finite().nonnegative().max(1_000_000_000)
+    .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 0.000001, "unit_price supports at most two decimal places"),
+});
+
+const draftSchema = z.object({
+  from_store_id: uuidSchema.optional(),
+  to_store_id: uuidSchema,
+  reason: z.string().trim().min(1).max(2000).default("Interstore transfer to Store"),
+  posting_date: z.string().date(),
+  document_date: z.string().date(),
+  order_no: z.string().trim().max(80).nullable().optional(),
+  remarks: z.string().trim().max(2000).nullable().optional(),
+  items: z.array(draftItemSchema).min(1).max(100),
+}).refine(
+  (value) => new Set(value.items.map((item) => item.product_id)).size === value.items.length,
+  "Each product may appear only once",
+);
+
+type DraftInput = z.infer<typeof draftSchema>;
+type DraftHeader = {
+  id: string;
+  from_store_id: string;
+  to_store_id: string;
+  status: string;
+};
+
+type DraftSnapshot = {
+  product_id: string;
+  qty_per_uom: string;
+  package_uom: string;
+  retail_uom: string;
+  product_name_snapshot: string;
+};
+
+async function insertDraftItems(
+  client: import("./db").DbClient,
+  transferId: string,
+  items: DraftInput["items"],
+  snapshots: Map<string, DraftSnapshot> = new Map(),
+) {
+  for (const item of items) {
+    const snapshot = snapshots.get(item.product_id);
+    const result = await client.query(
+      `INSERT INTO store_transfer_items
+         (transfer_id, product_id, qty, package_qty, qty_per_uom, package_uom,
+          retail_uom, package_price, unit_price, line_total, product_name_snapshot)
+       SELECT $1, product.id, $3, ROUND($3::NUMERIC / COALESCE($5::NUMERIC, product.qty_per_uom), 3),
+              COALESCE($5::NUMERIC, product.qty_per_uom), COALESCE($6, product.uom),
+              COALESCE($7, product.retail_unit),
+              ROUND($4::NUMERIC * COALESCE($5::NUMERIC, product.qty_per_uom), 2), $4,
+              ROUND($3::NUMERIC * $4::NUMERIC, 2), COALESCE($8, product.name)
+       FROM products AS product
+       WHERE product.id = $2 AND (product.is_active = TRUE OR $5::NUMERIC IS NOT NULL)
+         AND COALESCE($5::NUMERIC, product.qty_per_uom) > 0
+       RETURNING id`,
+      [transferId, item.product_id, item.qty, item.unit_price, snapshot?.qty_per_uom ?? null,
+        snapshot?.package_uom ?? null, snapshot?.retail_uom ?? null,
+        snapshot?.product_name_snapshot ?? null],
+    );
+    if (!result.rows[0]) {
+      throw new HttpError(400, "Active product with a valid pack size required", "INVALID_PRODUCT");
+    }
+  }
+  await client.query(
+    `UPDATE store_transfers SET total_amount = (
+       SELECT SUM(line_total) FROM store_transfer_items WHERE transfer_id = $1
+     ) WHERE id = $1`,
+    [transferId],
+  );
+}
+
+async function lockDraft(client: import("./db").DbClient, transferId: string) {
+  const result = await client.query<DraftHeader>(
+    `SELECT id, from_store_id, to_store_id, status
+     FROM store_transfers WHERE id = $1 FOR UPDATE`,
+    [transferId],
+  );
+  if (!result.rows[0]) throw new HttpError(404, "Transfer not found", "NOT_FOUND");
+  return result.rows[0];
+}
+
+function assertDraft(status: string) {
+  if (status !== "DRAFT") {
+    throw new HttpError(409, "Transfer is no longer a draft", "INVALID_STATUS_TRANSITION");
+  }
+}
+
 type TransferStatus = "PENDING" | "APPROVED" | "IN_TRANSIT" | "RECEIVED";
 
 export function createTransferRouter(database: Database) {
@@ -45,6 +136,7 @@ export function createTransferRouter(database: Database) {
       throw new HttpError(403, "Store accounts may only view their own transfers", "FORBIDDEN");
     }
     const storeFilter = principal.role === "ADMIN" ? requestedStoreId : principal.storeId;
+    const ebtOnly = request.query.ebt_only === "true";
     const result = await database.query(
       `SELECT transfer.*,
               sender.store_code AS from_store_code, sender.store_name AS from_store_name,
@@ -58,18 +150,203 @@ export function createTransferRouter(database: Database) {
            'id', line.id, 'product_id', line.product_id, 'plu', product.plu,
            'product_name', product.name, 'qty', line.qty,
            'received_qty', line.received_qty, 'expiration_date', line.expiration_date,
-           'note', line.note
+           'note', line.note, 'package_qty', line.package_qty,
+           'qty_per_uom', line.qty_per_uom, 'package_uom', line.package_uom,
+           'retail_uom', line.retail_uom, 'package_price', line.package_price,
+           'unit_price', line.unit_price, 'line_total', line.line_total,
+           'product_name_snapshot', line.product_name_snapshot
          ) ORDER BY product.plu) AS lines
          FROM store_transfer_items AS line
          JOIN products AS product ON product.id = line.product_id
          WHERE line.transfer_id = transfer.id
        ) AS items ON TRUE
        WHERE ($1::UUID IS NULL OR transfer.from_store_id = $1 OR transfer.to_store_id = $1)
+         AND (NOT $2::BOOLEAN OR transfer.status IN ('DRAFT', 'POSTED', 'CANCELLED'))
        ORDER BY transfer.created_at DESC
-       LIMIT 500`,
-      [storeFilter],
+       LIMIT CASE WHEN $2::BOOLEAN THEN NULL ELSE 500 END`,
+      [storeFilter, ebtOnly],
     );
     response.json(result.rows);
+  });
+
+  router.get("/products", async (request, response) => {
+    if (request.principal?.role !== "MS") {
+      throw new HttpError(403, "Store manager access required", "FORBIDDEN");
+    }
+    const search = parse(z.string().trim().max(100), request.query.search ?? "");
+    const page = parse(z.coerce.number().int().min(0).max(4000), request.query.page ?? 0);
+    const result = await database.query(
+      `SELECT id, plu, name, uom, retail_unit, qty_per_uom, selling_price
+       FROM products
+       WHERE is_active = TRUE AND
+         ($1 = '' OR plu ILIKE '%' || $1 || '%'
+          OR unaccent(LOWER(name)) LIKE unaccent(LOWER('%' || $1 || '%')))
+       ORDER BY name, id LIMIT 26 OFFSET $2`,
+      [search, page * 25],
+    );
+    response.json({ items: result.rows.slice(0, 25), has_more: result.rows.length > 25 });
+  });
+
+  router.use("/drafts", (request, _response, next) => {
+    if (request.principal?.role !== "MS") {
+      next(new HttpError(403, "Store manager access required", "FORBIDDEN"));
+      return;
+    }
+    next();
+  });
+
+  router.post("/drafts", async (request, response) => {
+    const principal = request.principal!;
+    const body = parse(draftSchema, request.body);
+    const fromStoreId = principal.role === "ADMIN" ? body.from_store_id : principal.storeId;
+    if (!fromStoreId) throw new HttpError(400, "from_store_id is required", "VALIDATION_ERROR");
+    if (fromStoreId === body.to_store_id) {
+      throw new HttpError(400, "Transfer stores must be different", "VALIDATION_ERROR");
+    }
+    const transfer = await inTransaction(database, async (client) => {
+      const stores = await client.query(
+        `SELECT id FROM stores WHERE id = ANY($1::UUID[])
+           AND is_active = TRUE AND is_warehouse = FALSE ORDER BY id FOR UPDATE`,
+        [[fromStoreId, body.to_store_id]],
+      );
+      if (stores.rowCount !== 2) throw new HttpError(404, "Active retail store not found", "NOT_FOUND");
+      let header: { id: string } | undefined;
+      for (let attempt = 0; attempt < 10 && !header; attempt++) {
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO store_transfers
+             (doc_no, from_store_id, to_store_id, status, reason, created_by,
+              editable_by_store_id, posting_date, document_date, order_no, remarks)
+           VALUES (LPAD(nextval('ebt_transfer_document_seq')::TEXT, 8, '0'),
+                   $1, $2, 'DRAFT', $3, $4, $1, $5, $6, $7, $8)
+           ON CONFLICT (doc_no) DO NOTHING RETURNING id`,
+          [fromStoreId, body.to_store_id, body.reason, principal.id, body.posting_date,
+            body.document_date, body.order_no ?? null, body.remarks ?? null],
+        );
+        header = inserted.rows[0];
+      }
+      if (!header) throw new HttpError(409, "Could not allocate transfer number", "DOCUMENT_NUMBER_CONFLICT");
+      await insertDraftItems(client, header.id, body.items);
+      const result = await client.query("SELECT * FROM store_transfers WHERE id = $1", [header.id]);
+      return result.rows[0];
+    });
+    response.status(201).json(transfer);
+  });
+
+  const updateDraft = async (request: Request, response: Response) => {
+    const principal = request.principal!;
+    if (principal.role !== "MS") throw new HttpError(403, "Store manager access required", "FORBIDDEN");
+    const transferId = parse(uuidSchema, request.params.id);
+    const transfer = await inTransaction(database, async (client) => {
+      const current = await lockDraft(client, transferId);
+      if (principal.role !== "ADMIN" && principal.storeId !== current.from_store_id) {
+        throw new HttpError(403, "Only the sending store may edit a draft", "FORBIDDEN");
+      }
+      assertDraft(current.status);
+      const body = parse(draftSchema, request.body);
+      if (body.to_store_id !== current.to_store_id ||
+          (body.from_store_id && body.from_store_id !== current.from_store_id)) {
+        throw new HttpError(400, "A draft's stores cannot be changed", "VALIDATION_ERROR");
+      }
+      await client.query(
+        `UPDATE store_transfers
+         SET reason = $2, posting_date = $3, document_date = $4, order_no = $5, remarks = $6
+         WHERE id = $1`,
+        [transferId, body.reason, body.posting_date, body.document_date, body.order_no ?? null, body.remarks ?? null],
+      );
+      const oldItems = await client.query<DraftSnapshot>(
+        `SELECT product_id, qty_per_uom, package_uom, retail_uom, product_name_snapshot
+         FROM store_transfer_items WHERE transfer_id = $1 FOR UPDATE`,
+        [transferId],
+      );
+      await client.query("DELETE FROM store_transfer_items WHERE transfer_id = $1", [transferId]);
+      await insertDraftItems(client, transferId, body.items,
+        new Map(oldItems.rows.map((item) => [item.product_id, item])));
+      const result = await client.query("SELECT * FROM store_transfers WHERE id = $1", [transferId]);
+      return result.rows[0];
+    });
+    response.json(transfer);
+  };
+  router.patch(["/drafts/:id", "/:id"], updateDraft);
+  router.put(["/drafts/:id", "/:id"], updateDraft);
+
+  router.delete(["/drafts/:id", "/:id"], async (request, response) => {
+    const principal = request.principal!;
+    if (principal.role !== "MS") throw new HttpError(403, "Store manager access required", "FORBIDDEN");
+    const transferId = parse(uuidSchema, request.params.id);
+    const transfer = await inTransaction(database, async (client) => {
+      const current = await lockDraft(client, transferId);
+      if (principal.role !== "ADMIN" && principal.storeId !== current.from_store_id) {
+        throw new HttpError(403, "Only the sending store may cancel a draft", "FORBIDDEN");
+      }
+      assertDraft(current.status);
+      const result = await client.query(
+        `UPDATE store_transfers SET status = 'CANCELLED', editable_by_store_id = NULL
+         WHERE id = $1 RETURNING *`, [transferId],
+      );
+      return result.rows[0];
+    });
+    response.json(transfer);
+  });
+
+  router.post("/drafts/:id/add", async (request, response) => {
+    const principal = request.principal!;
+    const transferId = parse(uuidSchema, request.params.id);
+    const transfer = await inTransaction(database, async (client) => {
+      const current = await lockDraft(client, transferId);
+      if (principal.role !== "ADMIN" && principal.storeId !== current.to_store_id) {
+        throw new HttpError(403, "Only the receiving store may accept a draft", "FORBIDDEN");
+      }
+      assertDraft(current.status);
+      const lines = await client.query<{ product_id: string; qty: string }>(
+        `SELECT product_id, qty FROM store_transfer_items
+         WHERE transfer_id = $1 ORDER BY product_id FOR UPDATE`, [transferId],
+      );
+      if (!lines.rows.length) throw new HttpError(409, "Transfer has no items", "EMPTY_TRANSFER");
+      const productIds = lines.rows.map((line) => line.product_id);
+      const stores = [current.from_store_id, current.to_store_id].sort();
+      await client.query(
+        `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
+         SELECT stores.store_id, products.product_id, 0
+         FROM unnest($1::UUID[]) AS stores(store_id)
+         CROSS JOIN unnest($2::UUID[]) AS products(product_id)
+         ORDER BY stores.store_id, products.product_id
+         ON CONFLICT (store_id, product_id) DO NOTHING`,
+        [stores, productIds],
+      );
+      await client.query(
+        `SELECT store_id, product_id FROM store_shelf_inventory
+         WHERE store_id = ANY($1::UUID[]) AND product_id = ANY($2::UUID[])
+         ORDER BY store_id, product_id FOR UPDATE`,
+        [stores, productIds],
+      );
+      for (const line of lines.rows) {
+        for (const [storeId, direction] of [[current.from_store_id, -1], [current.to_store_id, 1]] as const) {
+          const stock = await client.query<{ current_qty: string }>(
+            `UPDATE store_shelf_inventory SET current_qty = current_qty + $3::NUMERIC * $4,
+                    updated_at = NOW()
+             WHERE store_id = $1 AND product_id = $2 RETURNING current_qty`,
+            [storeId, line.product_id, line.qty, direction],
+          );
+          await client.query(
+            `INSERT INTO inventory_history
+               (store_id, product_id, change_type, qty_change, qty_after, reference_id, note, created_by)
+             VALUES ($1, $2, 'TRANSFER', $3::NUMERIC * $4, $5, $6, 'eBT transfer', $7)`,
+            [storeId, line.product_id, line.qty, direction, stock.rows[0]!.current_qty, transferId, principal.id],
+          );
+        }
+        await client.query(
+          "UPDATE store_transfer_items SET received_qty = qty WHERE transfer_id = $1 AND product_id = $2",
+          [transferId, line.product_id],
+        );
+      }
+      const result = await client.query(
+        `UPDATE store_transfers SET status = 'POSTED', editable_by_store_id = NULL,
+                accepted_by = $2, accepted_at = NOW()
+         WHERE id = $1 RETURNING *`, [transferId, principal.id],
+      );
+      return result.rows[0];
+    });
+    response.json(transfer);
   });
 
   router.post("/", async (request, response) => {

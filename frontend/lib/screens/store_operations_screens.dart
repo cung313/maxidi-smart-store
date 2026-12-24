@@ -45,6 +45,29 @@ void _operationNotice(BuildContext context, String message) {
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 }
 
+String _reportMoney(Json row, String field) =>
+    row[field] == null ? '—' : money(numberOf(row, field));
+
+String _reportNumber(Json row, String field, {String suffix = ''}) =>
+    row[field] == null ? '—' : '${numberOf(row, field)}$suffix';
+
+Widget _targetMetric(
+  Json row,
+  String field,
+  double target, {
+  bool minimum = false,
+}) {
+  if (row[field] == null) return const Text('—');
+  final value = numberOf(row, field);
+  final met = minimum ? value >= target : value <= target;
+  return Text(
+    minimum ? '${money(value)}/giờ' : '$value%',
+    style: TextStyle(
+      color: met ? const Color(0xff15803d) : const Color(0xffb91c1c),
+    ),
+  );
+}
+
 class SalesReportScreen extends ConsumerStatefulWidget {
   const SalesReportScreen({super.key});
 
@@ -429,6 +452,13 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
             final chartMax = _chartMaximum(maxSales);
             return ListView(
               children: [
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    'Mục tiêu: Hủy ≤ 0,80% · Giảm giá ≤ 0,80% · Tổng chi phí ≤ 1,60% · '
+                    'Productivity ≥ 1.100.000 đ/giờ · Kiểm kê Fresh 1,75% / Ambient 0,35%',
+                  ),
+                ),
                 SizedBox(
                   height: 210,
                   child: BarChart(
@@ -436,17 +466,18 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                       maxY: chartMax,
                       barGroups: [
                         for (var index = 0; index < rows.length; index++)
-                          BarChartGroupData(
-                            x: index,
-                            barRods: [
-                              BarChartRodData(
-                                toY: numberOf(rows[index], 'total_sales'),
-                                color: const Color(0xff0f2942),
-                                width: 12,
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                            ],
-                          ),
+                          if (rows[index]['total_sales'] != null)
+                            BarChartGroupData(
+                              x: index,
+                              barRods: [
+                                BarChartRodData(
+                                  toY: numberOf(rows[index], 'total_sales'),
+                                  color: const Color(0xff0f2942),
+                                  width: 12,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ],
+                            ),
                       ],
                       titlesData: FlTitlesData(
                         leftTitles: AxisTitles(
@@ -500,50 +531,60 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                   scrollDirection: Axis.horizontal,
                   child: DataTable(
                     columns: const [
-                      DataColumn(label: Text('Ngày')),
-                      DataColumn(label: Text('Doanh thu')),
-                      DataColumn(label: Text('Doanh thu ròng')),
-                      DataColumn(label: Text('Hủy / %')),
-                      DataColumn(label: Text('Giảm / %')),
-                      DataColumn(label: Text('Tiền mặt / %')),
-                      DataColumn(label: Text('QR / %')),
-                      DataColumn(label: Text('Số khách')),
-                      DataColumn(label: Text('Giờ làm NV')),
-                      DataColumn(label: Text('Productivity (DT/giờ)')),
+                      DataColumn(label: Text('Date')),
+                      DataColumn(label: Text('Revenue')),
+                      DataColumn(label: Text('Transaction')),
+                      DataColumn(label: Text('Average bill')),
+                      DataColumn(label: Text('Hủy')),
+                      DataColumn(label: Text('% Disposal')),
+                      DataColumn(label: Text('Hủy đầu vào')),
+                      DataColumn(label: Text('Giảm giá')),
+                      DataColumn(label: Text('% Discount')),
+                      DataColumn(label: Text('Total chi phí')),
+                      DataColumn(label: Text('% Total chi phí')),
+                      DataColumn(label: Text('Productivity')),
+                      DataColumn(label: Text('Số giờ công')),
                     ],
                     rows: [
                       for (final row in rows)
                         DataRow(
                           cells: [
                             DataCell(Text(formatDateVn(textOf(row, 'date')))),
-                            DataCell(Text(money(numberOf(row, 'total_sales')))),
-                            DataCell(Text(money(numberOf(row, 'net_revenue')))),
+                            DataCell(Text(_reportMoney(row, 'total_sales'))),
                             DataCell(
                               Text(
-                                '${money(numberOf(row, 'write_off_amount'))} / ${numberOf(row, 'write_off_pct')}%',
+                                row['customer_count'] == null
+                                    ? '—'
+                                    : numberOf(
+                                        row,
+                                        'customer_count',
+                                      ).toInt().toString(),
                               ),
                             ),
                             DataCell(
-                              Text(
-                                '${money(numberOf(row, 'discount_amount'))} / ${numberOf(row, 'discount_pct')}%',
-                              ),
+                              Text(_reportMoney(row, 'avg_basket_value')),
                             ),
                             DataCell(
-                              Text(
-                                '${money(numberOf(row, 'cash_total'))} / ${numberOf(row, 'cash_pct')}%',
-                              ),
+                              Text(_reportMoney(row, 'write_off_amount')),
+                            ),
+                            DataCell(_targetMetric(row, 'write_off_pct', .8)),
+                            DataCell(
+                              Text(_reportMoney(row, 'input_disposal_amount')),
                             ),
                             DataCell(
-                              Text(
-                                '${money(numberOf(row, 'qr_total'))} / ${numberOf(row, 'qr_pct')}%',
-                              ),
+                              Text(_reportMoney(row, 'discount_amount')),
                             ),
+                            DataCell(_targetMetric(row, 'discount_pct', .8)),
                             DataCell(
-                              Text(
-                                numberOf(
-                                  row,
-                                  'customer_count',
-                                ).toInt().toString(),
+                              Text(_reportMoney(row, 'total_cost_amount')),
+                            ),
+                            DataCell(_targetMetric(row, 'total_cost_pct', 1.6)),
+                            DataCell(
+                              _targetMetric(
+                                row,
+                                'productivity',
+                                1100000,
+                                minimum: true,
                               ),
                             ),
                             DataCell(
@@ -552,12 +593,7 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                                     ? null
                                     : () => _editStaffHours(row),
                                 icon: const Icon(Icons.edit_outlined, size: 16),
-                                label: Text(textOf(row, 'staff_hours', '0')),
-                              ),
-                            ),
-                            DataCell(
-                              Text(
-                                '${money(numberOf(row, 'productivity'))}/giờ',
+                                label: Text(_reportNumber(row, 'staff_hours')),
                               ),
                             ),
                           ],
@@ -614,15 +650,15 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                   children: [
                     _metricCard(
                       'Tuần này',
-                      money(numberOf(current, 'total_sales')),
+                      _reportMoney(current, 'total_sales'),
                     ),
                     _metricCard(
                       'Tuần trước',
-                      money(numberOf(previous, 'total_sales')),
+                      _reportMoney(previous, 'total_sales'),
                     ),
                     _metricCard(
                       'Hóa đơn',
-                      '${numberOf(current, 'customer_count').toInt()} / ${numberOf(previous, 'customer_count').toInt()}',
+                      '${current['customer_count'] ?? '—'} / ${previous['customer_count'] ?? '—'}',
                     ),
                     _metricCard(
                       'Số lượng bán',
@@ -637,21 +673,28 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                       maxY: _chartMaximum(maxSales),
                       barGroups: [
                         for (var index = 0; index < days.length; index++)
-                          BarChartGroupData(
-                            x: index,
-                            barRods: [
-                              BarChartRodData(
-                                toY: numberOf(days[index], 'total_sales'),
-                                color: const Color(0xff0f2942),
-                                width: 12,
-                              ),
-                              BarChartRodData(
-                                toY: numberOf(days[index], 'last_week_sales'),
-                                color: const Color(0xffcbd5e1),
-                                width: 12,
-                              ),
-                            ],
-                          ),
+                          if (days[index]['total_sales'] != null ||
+                              days[index]['last_week_sales'] != null)
+                            BarChartGroupData(
+                              x: index,
+                              barRods: [
+                                if (days[index]['total_sales'] != null)
+                                  BarChartRodData(
+                                    toY: numberOf(days[index], 'total_sales'),
+                                    color: const Color(0xff0f2942),
+                                    width: 12,
+                                  ),
+                                if (days[index]['last_week_sales'] != null)
+                                  BarChartRodData(
+                                    toY: numberOf(
+                                      days[index],
+                                      'last_week_sales',
+                                    ),
+                                    color: const Color(0xffcbd5e1),
+                                    width: 12,
+                                  ),
+                              ],
+                            ),
                       ],
                       titlesData: FlTitlesData(
                         leftTitles: AxisTitles(
@@ -712,9 +755,9 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                         DataRow(
                           cells: [
                             DataCell(Text(formatDateVn(textOf(day, 'date')))),
-                            DataCell(Text(money(numberOf(day, 'total_sales')))),
+                            DataCell(Text(_reportMoney(day, 'total_sales'))),
                             DataCell(
-                              Text(money(numberOf(day, 'last_week_sales'))),
+                              Text(_reportMoney(day, 'last_week_sales')),
                             ),
                             DataCell(
                               Text(
@@ -723,28 +766,30 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
                                     : '${numberOf(day, 'wow_pct')}%',
                               ),
                             ),
-                            DataCell(Text(money(numberOf(day, 'net_revenue')))),
+                            DataCell(Text(_reportMoney(day, 'net_revenue'))),
                             DataCell(
                               Text(
-                                '${money(numberOf(day, 'write_off_amount'))} / ${numberOf(day, 'write_off_pct')}%',
+                                '${_reportMoney(day, 'write_off_amount')} / ${_reportNumber(day, 'write_off_pct', suffix: '%')}',
                               ),
                             ),
                             DataCell(
                               Text(
-                                '${money(numberOf(day, 'discount_amount'))} / ${numberOf(day, 'discount_pct')}%',
+                                '${_reportMoney(day, 'discount_amount')} / ${_reportNumber(day, 'discount_pct', suffix: '%')}',
+                              ),
+                            ),
+                            DataCell(
+                              Text(
+                                day['customer_count'] == null
+                                    ? '—'
+                                    : numberOf(
+                                        day,
+                                        'customer_count',
+                                      ).toInt().toString(),
                               ),
                             ),
                             DataCell(
                               Text(
                                 numberOf(day, 'items_sold_count').toString(),
-                              ),
-                            ),
-                            DataCell(
-                              Text(
-                                numberOf(
-                                  day,
-                                  'customer_count',
-                                ).toInt().toString(),
                               ),
                             ),
                           ],

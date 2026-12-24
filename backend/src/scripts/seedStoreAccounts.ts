@@ -50,7 +50,7 @@ async function seedStoreAccounts() {
       ];
 
       for (const account of accounts) {
-        await client.query(
+        const result = await client.query(
           `INSERT INTO users
              (store_id, username, email, password_hash, full_name, role,
               pos_terminal, default_float_amount, device_mode, is_active)
@@ -64,7 +64,9 @@ async function seedStoreAccounts() {
              default_float_amount = EXCLUDED.default_float_amount,
              device_mode = EXCLUDED.device_mode,
              is_active = TRUE,
-             updated_at = NOW()`,
+             updated_at = NOW()
+           WHERE users.store_id = EXCLUDED.store_id AND users.role = EXCLUDED.role
+           RETURNING id`,
           [
             store.id,
             account.username,
@@ -77,6 +79,9 @@ async function seedStoreAccounts() {
             account.posTerminal ? "PHYSICAL_POS" : "MOBILE_SIM",
           ],
         );
+        if (result.rowCount !== 1) {
+          throw new Error(`Account ${account.username} belongs to another store or role.`);
+        }
       }
     }
 

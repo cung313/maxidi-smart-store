@@ -7,7 +7,7 @@ import { inTransaction } from "./db";
 import { requireAuth } from "./auth";
 import { HttpError } from "./errors";
 import { dateSchema, parse, uuidSchema } from "./validation";
-import { calculateRevenue, lockOpenStoreDay } from "./pos-services";
+import { lockOpenStoreDay } from "./pos-services";
 import { dateVn, reportSheet } from "./report-workbook";
 
 const upload = multer({
@@ -17,46 +17,59 @@ const upload = multer({
 
 type DailyMetric = {
   date: string;
-  total_sales: string;
-  write_off_amount: string;
-  discount_amount: string;
-  voucher_total: string;
-  gross_sales: string;
-  net_revenue: string;
-  cash_total: string;
-  qr_total: string;
-  customer_count: number;
-  staff_hours: string;
+  total_sales: string | null;
+  write_off_amount: string | null;
+  discount_amount: string | null;
+  input_disposal_amount: string | null;
+  total_cost_amount: string | null;
+  total_cost_pct: string | null;
+  voucher_total: string | null;
+  gross_sales: string | null;
+  net_revenue: string | null;
+  cash_total: string | null;
+  qr_total: string | null;
+  customer_count: number | null;
+  staff_hours: string | null;
   items_sold_count: string;
-  write_off_pct: string;
-  discount_pct: string;
-  cash_pct: string;
-  qr_pct: string;
-  avg_basket_value: string;
+  write_off_pct: string | null;
+  discount_pct: string | null;
+  cash_pct: string | null;
+  qr_pct: string | null;
+  avg_basket_value: string | null;
 };
 
 const dailyMetricsSql = (fillDates: boolean) => `
   WITH registers AS (
     SELECT register_date AS day, store_id,
-           SUM(total_sales) AS total_sales,
+           SUM(total_sales + CASE WHEN is_ebt_daily THEN 0 ELSE COALESCE(voucher_total, 0) END) AS total_sales,
            SUM(net_cash_receipt) AS cash_total,
            SUM(qr_pay_total) AS qr_total,
            SUM(discount_total) AS discount_total,
            SUM(write_off_total) AS write_off_total,
+           SUM(input_disposal_total) AS input_disposal_total,
            SUM(voucher_total) AS voucher_total,
            SUM(customer_count)::INT AS customer_count,
            SUM(items_sold_count)::NUMERIC(14,3) AS items_sold_count,
-           BOOL_OR(is_imported) AS imported
+           BOOL_OR(is_imported) AS imported,
+           BOOL_OR(is_ebt_daily) AS ebt_daily
     FROM (
       SELECT reg.*,
              COALESCE(reg.remarks = 'Imported daily report', FALSE) AS is_imported,
              BOOL_OR(COALESCE(reg.remarks = 'Imported daily report', FALSE))
-               OVER (PARTITION BY reg.register_date, reg.store_id) AS has_import
+               OVER (PARTITION BY reg.register_date, reg.store_id) AS has_import,
+             BOOL_OR(reg.is_ebt_daily) OVER (PARTITION BY reg.register_date, reg.store_id) AS has_ebt,
+             BOOL_OR(NOT reg.is_ebt_daily AND
+               (reg.total_sales IS NOT NULL OR reg.customer_count > 0 OR reg.net_cash_receipt IS NOT NULL
+                OR reg.qr_pay_total IS NOT NULL))
+               OVER (PARTITION BY reg.register_date, reg.store_id) AS has_live_register
       FROM store_cash_registers AS reg
       WHERE reg.register_date BETWEEN COALESCE($1::DATE, DATE '0001-01-01') AND COALESCE($2::DATE, DATE '9999-12-31')
         AND ($3::UUID IS NULL OR reg.store_id = $3::UUID)
     ) AS selected_registers
-    WHERE NOT has_import OR is_imported
+    WHERE CASE WHEN has_import THEN is_imported
+               WHEN has_live_register THEN NOT is_ebt_daily
+               WHEN has_ebt THEN is_ebt_daily
+               ELSE TRUE END
     GROUP BY register_date, store_id
   ),
   pos_sales AS (
@@ -145,25 +158,47 @@ const dailyMetricsSql = (fillDates: boolean) => `
   combined AS (
     SELECT COALESCE(reg.day, pos.day, legacy.day, issues.day, refund.day) AS day,
            COALESCE(reg.store_id, pos.store_id, legacy.store_id, issues.store_id, refund.store_id) AS store_id,
-           CASE WHEN reg.imported THEN reg.total_sales
+           CASE WHEN reg.day IS NULL AND pos.day IS NULL AND legacy.day IS NULL AND refund.day IS NULL THEN NULL
+                WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN COALESCE(pos.total_sales, 0) + COALESCE(legacy.total_sales, 0)
+                WHEN reg.imported THEN reg.total_sales
                 WHEN reg.total_sales IS NOT NULL THEN reg.total_sales + COALESCE(legacy.total_sales, 0)
                 ELSE COALESCE(pos.total_sales, 0) + COALESCE(legacy.total_sales, 0) END - COALESCE(refund.amount, 0) AS total_sales,
-           CASE WHEN reg.imported THEN COALESCE(reg.cash_total, 0)
+           CASE WHEN reg.day IS NULL AND pos.day IS NULL AND legacy.day IS NULL AND refund.day IS NULL THEN NULL
+                WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN COALESCE(pos.cash_total, 0) + COALESCE(legacy.cash_total, 0)
+                WHEN reg.ebt_daily THEN reg.cash_total
+                WHEN reg.imported THEN COALESCE(reg.cash_total, 0)
                 WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.cash_total, 0) + COALESCE(legacy.cash_total, 0)
                 ELSE COALESCE(pos.cash_total, 0) + COALESCE(legacy.cash_total, 0) END - COALESCE(refund.cash_total, 0) AS cash_total,
-           CASE WHEN reg.imported THEN COALESCE(reg.qr_total, 0)
+           CASE WHEN reg.day IS NULL AND pos.day IS NULL AND legacy.day IS NULL AND refund.day IS NULL THEN NULL
+                WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN COALESCE(pos.qr_total, 0) + COALESCE(legacy.qr_total, 0)
+                WHEN reg.ebt_daily THEN reg.qr_total
+                WHEN reg.imported THEN COALESCE(reg.qr_total, 0)
                 WHEN reg.total_sales IS NOT NULL THEN COALESCE(reg.qr_total, 0) + COALESCE(legacy.qr_total, 0)
                 ELSE COALESCE(pos.qr_total, 0) + COALESCE(legacy.qr_total, 0) END - COALESCE(refund.qr_total, 0) AS qr_total,
-           CASE WHEN reg.total_sales IS NOT NULL THEN reg.discount_total
+           CASE WHEN reg.day IS NULL AND pos.day IS NULL AND legacy.day IS NULL AND refund.day IS NULL THEN NULL
+                WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN COALESCE(pos.discount_total, 0)
+                WHEN reg.total_sales IS NOT NULL THEN reg.discount_total
                 ELSE COALESCE(pos.discount_total, 0) END - COALESCE(refund.discount_total, 0) AS discount_total,
-           COALESCE(reg.voucher_total, 0) AS voucher_total,
-           CASE WHEN reg.imported THEN reg.customer_count
+           CASE WHEN reg.day IS NULL AND pos.day IS NULL AND legacy.day IS NULL AND refund.day IS NULL THEN NULL
+                WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN 0 ELSE reg.voucher_total END AS voucher_total,
+           CASE WHEN reg.day IS NULL AND pos.day IS NULL AND legacy.day IS NULL AND refund.day IS NULL THEN NULL
+                WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN COALESCE(pos.customer_count, 0) + COALESCE(legacy.customer_count, 0)
+                WHEN reg.imported THEN reg.customer_count
                 WHEN reg.total_sales IS NOT NULL THEN reg.customer_count + COALESCE(legacy.customer_count, 0)
                 ELSE COALESCE(pos.customer_count, 0) + COALESCE(legacy.customer_count, 0) END AS customer_count,
-           CASE WHEN reg.imported THEN reg.items_sold_count
+           CASE WHEN reg.ebt_daily AND (pos.day IS NOT NULL OR legacy.day IS NOT NULL OR refund.day IS NOT NULL)
+                  THEN COALESCE(pos.items_sold_count, 0) + COALESCE(legacy.items_sold_count, 0)
+                WHEN reg.imported THEN reg.items_sold_count
                 WHEN reg.total_sales IS NOT NULL THEN reg.items_sold_count + COALESCE(legacy.items_sold_count, 0)
                 ELSE COALESCE(pos.items_sold_count, 0) + COALESCE(legacy.items_sold_count, 0) END - COALESCE(refund.qty, 0) AS items_sold_count,
-           COALESCE(issues.total_amount, NULLIF(reg.write_off_total, 0), 0) AS write_off_amount
+           COALESCE(issues.total_amount, reg.write_off_total) AS write_off_amount,
+           reg.input_disposal_total
     FROM registers AS reg
     FULL JOIN pos ON pos.day = reg.day AND pos.store_id = reg.store_id
     FULL JOIN legacy ON legacy.day = COALESCE(reg.day, pos.day)
@@ -177,27 +212,47 @@ const dailyMetricsSql = (fillDates: boolean) => `
     ${fillDates ? "SELECT generate_series($1::DATE, $2::DATE, INTERVAL '1 day')::DATE AS day" : "SELECT DISTINCT day FROM combined"}
   )
   SELECT dates.day::TEXT AS date,
-         COALESCE(SUM(data.total_sales), 0)::NUMERIC(14,2)::TEXT AS total_sales,
-         COALESCE(SUM(data.write_off_amount), 0)::NUMERIC(14,2)::TEXT AS write_off_amount,
-         COALESCE(SUM(data.discount_total), 0)::NUMERIC(14,2)::TEXT AS discount_amount,
-         COALESCE(SUM(data.voucher_total), 0)::NUMERIC(14,2)::TEXT AS voucher_total,
-         COALESCE(SUM(data.cash_total), 0)::NUMERIC(14,2)::TEXT AS cash_total,
-         COALESCE(SUM(data.qr_total), 0)::NUMERIC(14,2)::TEXT AS qr_total,
-         COALESCE(SUM(data.customer_count), 0)::INT AS customer_count,
-         COALESCE((SELECT SUM(hours.staff_hours) FROM store_cash_registers AS hours
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.total_sales) = COUNT(data.day)
+              THEN SUM(data.total_sales) END::NUMERIC(14,2)::TEXT AS total_sales,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.write_off_amount) = COUNT(data.day)
+              THEN SUM(data.write_off_amount) END::NUMERIC(14,2)::TEXT AS write_off_amount,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.discount_total) = COUNT(data.day)
+              THEN SUM(data.discount_total) END::NUMERIC(14,2)::TEXT AS discount_amount,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.input_disposal_total) = COUNT(data.day)
+              THEN SUM(data.input_disposal_total) END::NUMERIC(14,2)::TEXT AS input_disposal_amount,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.input_disposal_total) = COUNT(data.day)
+                   AND COUNT(data.write_off_amount) = COUNT(data.day)
+                   AND COUNT(data.discount_total) = COUNT(data.day)
+              THEN SUM(data.write_off_amount + data.discount_total + data.input_disposal_total)
+         END::NUMERIC(14,2)::TEXT AS total_cost_amount,
+         CASE WHEN SUM(data.total_sales) > 0 AND COUNT(data.total_sales) = COUNT(data.day)
+                   AND COUNT(data.day) > 0 AND COUNT(data.input_disposal_total) = COUNT(data.day)
+                   AND COUNT(data.write_off_amount) = COUNT(data.day)
+                   AND COUNT(data.discount_total) = COUNT(data.day)
+              THEN ROUND(SUM(data.write_off_amount + data.discount_total + data.input_disposal_total) * 100
+                         / SUM(data.total_sales), 2)
+         END::TEXT AS total_cost_pct,
+         SUM(data.voucher_total)::NUMERIC(14,2)::TEXT AS voucher_total,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.cash_total) = COUNT(data.day)
+              THEN SUM(data.cash_total) END::NUMERIC(14,2)::TEXT AS cash_total,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.qr_total) = COUNT(data.day)
+              THEN SUM(data.qr_total) END::NUMERIC(14,2)::TEXT AS qr_total,
+         CASE WHEN COUNT(data.day) > 0 AND COUNT(data.customer_count) = COUNT(data.day)
+              THEN SUM(data.customer_count) END::INT AS customer_count,
+         (SELECT SUM(hours.staff_hours) FROM store_cash_registers AS hours
                    WHERE hours.register_date = dates.day
-                     AND ($3::UUID IS NULL OR hours.store_id = $3::UUID)), 0)::NUMERIC(14,2)::TEXT AS staff_hours,
+                     AND ($3::UUID IS NULL OR hours.store_id = $3::UUID))::NUMERIC(14,2)::TEXT AS staff_hours,
          COALESCE(SUM(data.items_sold_count), 0)::NUMERIC(14,3)::TEXT AS items_sold_count,
-         CASE WHEN COALESCE(SUM(data.total_sales + data.discount_total + data.voucher_total), 0) = 0 THEN 0
-              ELSE ROUND(COALESCE(SUM(data.write_off_amount), 0) * 100 / SUM(data.total_sales + data.discount_total + data.voucher_total), 2) END::TEXT AS write_off_pct,
-         CASE WHEN COALESCE(SUM(data.total_sales + data.discount_total + data.voucher_total), 0) = 0 THEN 0
-              ELSE ROUND(COALESCE(SUM(data.discount_total), 0) * 100 / SUM(data.total_sales + data.discount_total + data.voucher_total), 2) END::TEXT AS discount_pct,
-         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
-              ELSE ROUND(COALESCE(SUM(data.cash_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS cash_pct,
-         CASE WHEN COALESCE(SUM(data.total_sales), 0) = 0 THEN 0
-              ELSE ROUND(COALESCE(SUM(data.qr_total), 0) * 100 / SUM(data.total_sales), 2) END::TEXT AS qr_pct,
-         CASE WHEN COALESCE(SUM(data.customer_count), 0) = 0 THEN 0
-              ELSE ROUND(SUM(data.total_sales) / SUM(data.customer_count), 2) END::TEXT AS avg_basket_value
+         CASE WHEN SUM(data.total_sales) > 0 AND COUNT(data.total_sales) = COUNT(data.day) AND COUNT(data.write_off_amount) = COUNT(data.day)
+              THEN ROUND(SUM(data.write_off_amount) * 100 / SUM(data.total_sales), 2) END::TEXT AS write_off_pct,
+         CASE WHEN SUM(data.total_sales) > 0 AND COUNT(data.total_sales) = COUNT(data.day) AND COUNT(data.discount_total) = COUNT(data.day)
+              THEN ROUND(SUM(data.discount_total) * 100 / SUM(data.total_sales), 2) END::TEXT AS discount_pct,
+         CASE WHEN SUM(data.total_sales) > 0 AND COUNT(data.total_sales) = COUNT(data.day) AND COUNT(data.cash_total) = COUNT(data.day)
+              THEN ROUND(SUM(data.cash_total) * 100 / SUM(data.total_sales), 2) END::TEXT AS cash_pct,
+         CASE WHEN SUM(data.total_sales) > 0 AND COUNT(data.total_sales) = COUNT(data.day) AND COUNT(data.qr_total) = COUNT(data.day)
+              THEN ROUND(SUM(data.qr_total) * 100 / SUM(data.total_sales), 2) END::TEXT AS qr_pct,
+         CASE WHEN SUM(data.customer_count) > 0 AND COUNT(data.total_sales) = COUNT(data.day) AND COUNT(data.customer_count) = COUNT(data.day)
+              THEN ROUND(SUM(data.total_sales) / SUM(data.customer_count), 2) END::TEXT AS avg_basket_value
   FROM date_rows AS dates
   LEFT JOIN combined AS data ON data.day = dates.day
   GROUP BY dates.day
@@ -382,22 +437,19 @@ async function workbookRows(buffer: Buffer, extension: string): Promise<unknown[
   return rows;
 }
 
-async function getDailyMetrics(database: Database, from: string, to: string, storeId: string | null) {
+export async function getDailyMetrics(database: Database, from: string, to: string, storeId: string | null) {
   const result = await database.query<DailyMetric>(dailyMetricsSql(true), [from, to, storeId]);
   return result.rows.map((row) => {
-    const amounts = calculateRevenue(
-      Number(row.total_sales),
-      Number(row.discount_amount),
-      Number(row.voucher_total ?? 0),
-      Number(row.write_off_amount),
-    );
+    const sales = row.total_sales === null ? null : Number(row.total_sales);
     return {
       ...row,
-      gross_sales: amounts.grossSales.toFixed(2),
-      net_revenue: amounts.netRevenue.toFixed(2),
-      productivity: Number(row.staff_hours) > 0
-        ? Math.round(Number(row.total_sales) / Number(row.staff_hours))
-        : 0,
+      gross_sales: sales === null || row.discount_amount === null
+        ? null : (sales + Number(row.discount_amount)).toFixed(2),
+      net_revenue: sales === null || row.write_off_amount === null
+        ? null : (sales - Number(row.write_off_amount)).toFixed(2),
+      productivity: sales !== null && Number(row.staff_hours) > 0
+        ? Math.round(sales / Number(row.staff_hours))
+        : null,
     };
   });
 }
@@ -407,7 +459,7 @@ export async function getRevenueMetrics(
 ) {
   const result = await database.query<DailyMetric>(dailyMetricsSql(false), [from, to, storeId]);
   const summary = result.rows.reduce((acc, row) => {
-    acc.totalRevenue += Number(row.total_sales) + Number(row.voucher_total ?? 0) - Number(row.write_off_amount);
+    acc.totalRevenue += Number(row.total_sales);
     acc.orderCount += Number(row.customer_count);
     return acc;
   }, { totalRevenue: 0, orderCount: 0 });
@@ -419,7 +471,8 @@ export async function getRevenueMetrics(
 }
 
 function total(rows: DailyMetric[], field: "total_sales" | "write_off_amount" | "discount_amount" | "cash_total" | "qr_total" | "customer_count" | "items_sold_count" | "gross_sales" | "net_revenue") {
-  return rows.reduce((sum, row) => sum + Number(row[field] ?? 0), 0);
+  return rows.some((row) => row[field] === null)
+    ? null : rows.reduce((sum, row) => sum + Number(row[field]), 0);
 }
 
 function dateOffset(date: string, days: number) {
@@ -443,21 +496,22 @@ async function getWeeklyReport(database: Database, weekStart: string, storeId: s
     const date = dateOffset(weekStart, index);
     const current = byDate.get(date)!;
     const previous = byDate.get(dateOffset(date, -7))!;
-    const lastSales = Number(previous.total_sales);
-    const sales = Number(current.total_sales);
+    const lastSales = previous.total_sales === null ? null : Number(previous.total_sales);
+    const sales = current.total_sales === null ? null : Number(current.total_sales);
     return {
       date,
       total_sales: sales,
       last_week_sales: lastSales,
-      wow_pct: lastSales === 0 ? null : Math.round((sales - lastSales) / lastSales * 10_000) / 100,
-      write_off_amount: Number(current.write_off_amount),
-      last_week_write_off_amount: Number(previous.write_off_amount),
-      discount_amount: Number(current.discount_amount),
-      last_week_discount_amount: Number(previous.discount_amount),
-      gross_sales: Number(current.gross_sales),
-      net_revenue: Number(current.net_revenue),
-      write_off_pct: Number(current.write_off_pct),
-      discount_pct: Number(current.discount_pct),
+      wow_pct: lastSales === null || lastSales === 0 || sales === null
+        ? null : Math.round((sales - lastSales) / lastSales * 10_000) / 100,
+      write_off_amount: current.write_off_amount === null ? null : Number(current.write_off_amount),
+      last_week_write_off_amount: previous.write_off_amount === null ? null : Number(previous.write_off_amount),
+      discount_amount: current.discount_amount === null ? null : Number(current.discount_amount),
+      last_week_discount_amount: previous.discount_amount === null ? null : Number(previous.discount_amount),
+      gross_sales: current.gross_sales === null ? null : Number(current.gross_sales),
+      net_revenue: current.net_revenue === null ? null : Number(current.net_revenue),
+      write_off_pct: current.write_off_pct === null ? null : Number(current.write_off_pct),
+      discount_pct: current.discount_pct === null ? null : Number(current.discount_pct),
       customer_count: current.customer_count,
       last_week_customer_count: previous.customer_count,
       items_sold_count: current.items_sold_count,
@@ -712,13 +766,17 @@ export function createSalesReportRouter(database: Database) {
            UNION ALL
            SELECT 1 FROM pos_refund_events
            WHERE store_id = $1 AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::DATE = $2::DATE
+           UNION ALL
+           SELECT 1 FROM store_cash_registers
+           WHERE store_id = $1 AND register_date = $2::DATE
+             AND (total_sales IS NOT NULL OR is_ebt_daily)
            LIMIT 1`,
           [storeId, row.registerDate],
         );
         if (existingSales.rows.length) {
           throw new HttpError(409, `Ngày ${row.registerDate} đã có giao dịch; không thể nhập đè báo cáo`, "REPORT_CONFLICT");
         }
-        await client.query(
+        const inserted = await client.query(
           `INSERT INTO store_cash_registers
              (register_date, store_id, pos_terminal, doc_no, starting_drawer, total_sales,
               write_off_total, discount_total, customer_count, items_sold_count,
@@ -726,25 +784,17 @@ export function createSalesReportRouter(database: Database) {
            VALUES ($1, $2, 'STORE', $3, 3000000, $4, COALESCE($5, 0), COALESCE($6, 0),
                    COALESCE($7, 0), COALESCE($8, 0), $9, $10, 'Imported daily report',
                    'Closed', $11, $11, NOW())
-           ON CONFLICT (store_id, register_date, pos_terminal) DO UPDATE SET
-             doc_no = COALESCE(EXCLUDED.doc_no, store_cash_registers.doc_no),
-             total_sales = EXCLUDED.total_sales,
-             write_off_total = COALESCE($5, store_cash_registers.write_off_total),
-             discount_total = COALESCE($6, store_cash_registers.discount_total),
-             customer_count = COALESCE($7, store_cash_registers.customer_count),
-             items_sold_count = COALESCE($8, store_cash_registers.items_sold_count),
-             net_cash_receipt = COALESCE($9, store_cash_registers.net_cash_receipt),
-             qr_pay_total = COALESCE($10, store_cash_registers.qr_pay_total),
-             remarks = 'Imported daily report',
-             status = 'Closed', closed_by = EXCLUDED.closed_by,
-             closed_at = COALESCE(store_cash_registers.closed_at, NOW()),
-             updated_at = NOW()`,
+           ON CONFLICT (store_id, register_date, pos_terminal) DO NOTHING
+           RETURNING id`,
           [
             row.registerDate, storeId, row.docNo, row.totalSales, row.writeOffTotal,
             row.discountTotal, row.customerCount, row.itemsSoldCount, row.cashTotal,
             row.qrTotal, request.principal!.id,
           ],
         );
+        if (!inserted.rowCount) {
+          throw new HttpError(409, `Ngày ${row.registerDate} đã có két STORE; không thể nhập đè`, "REPORT_CONFLICT");
+        }
       }
     });
     response.status(201).json({ imported_rows: rows.length, store_id: storeId });
@@ -768,30 +818,76 @@ export function createSalesReportRouter(database: Database) {
     const weekly = await getWeeklyReport(database, mondayFor(weekStart), scope);
     const workbook = new ExcelJS.Workbook();
     const sum = (field: keyof typeof daily[number]) => daily.reduce((value, row) => value + Number(row[field] ?? 0), 0);
+    const knownSum = (field: keyof typeof daily[number]) =>
+      daily.every((row) => row[field] != null) ? sum(field) : null;
+    const numeric = (value: string | number | null) => value === null ? null : Number(value);
     const sales = sum("total_sales");
     const gross = sum("gross_sales");
     const hours = sum("staff_hours");
     const ratio = (numerator: number, denominator: number) => denominator === 0 ? 0 : numerator / denominator;
     reportSheet(workbook, "Báo cáo ngày", "BÁO CÁO BÁN HÀNG THEO NGÀY",
       `${dateVn(from)} – ${dateVn(to)}`, [
-        { title: "Ngày", kind: "text" }, { title: "Doanh thu", kind: "money" },
-        { title: "Doanh thu ròng", kind: "money" }, { title: "Hủy", kind: "money" },
-        { title: "% hủy", kind: "percent" }, { title: "Giảm", kind: "money" },
-        { title: "% giảm", kind: "percent" }, { title: "Tiền mặt", kind: "money" },
-        { title: "% tiền mặt", kind: "percent" }, { title: "QR", kind: "money" },
-        { title: "% QR", kind: "percent" }, { title: "Số khách", kind: "number" },
-        { title: "Giờ làm NV", kind: "number" }, { title: "Productivity", kind: "productivity" },
+        { title: "Date", kind: "text" }, { title: "Revenue", kind: "money" },
+        { title: "Transaction", kind: "number" }, { title: "Average bill", kind: "money" },
+        { title: "Hủy", kind: "money" }, { title: "% Disposal", kind: "percent" },
+        { title: "Hủy đầu vào", kind: "money" }, { title: "Giảm giá", kind: "money" },
+        { title: "% Discount", kind: "percent" }, { title: "Total chi phí", kind: "money" },
+        { title: "% Total chi phí", kind: "percent" }, { title: "Productivity", kind: "productivity" },
+        { title: "Số giờ công", kind: "number" },
       ], daily.map((row) => [
-        dateVn(row.date), Number(row.total_sales), Number(row.net_revenue), Number(row.write_off_amount),
-        Number(row.write_off_pct) / 100, Number(row.discount_amount), Number(row.discount_pct) / 100,
-        Number(row.cash_total), Number(row.cash_pct) / 100, Number(row.qr_total), Number(row.qr_pct) / 100,
-        Number(row.customer_count), Number(row.staff_hours ?? 0), row.productivity,
+        dateVn(row.date), numeric(row.total_sales), row.customer_count, numeric(row.avg_basket_value),
+        numeric(row.write_off_amount), row.write_off_pct === null ? null : Number(row.write_off_pct) / 100,
+        numeric(row.input_disposal_amount), numeric(row.discount_amount),
+        row.discount_pct === null ? null : Number(row.discount_pct) / 100, numeric(row.total_cost_amount),
+        row.total_cost_pct === null ? null : Number(row.total_cost_pct) / 100,
+        row.productivity, numeric(row.staff_hours),
       ]), [
-        "Tổng cộng", sales, sum("net_revenue"), sum("write_off_amount"), ratio(sum("write_off_amount"), gross),
-        sum("discount_amount"), ratio(sum("discount_amount"), gross), sum("cash_total"),
-        ratio(sum("cash_total"), sales), sum("qr_total"), ratio(sum("qr_total"), sales),
-        sum("customer_count"), hours, hours > 0 ? Math.round(sales / hours) : 0,
+        "Tổng cộng", knownSum("total_sales"), knownSum("customer_count"),
+        knownSum("total_sales") !== null && knownSum("customer_count") !== null && sum("customer_count") > 0
+          ? sales / sum("customer_count") : null,
+        knownSum("write_off_amount"), knownSum("write_off_amount") !== null && sales > 0
+          ? ratio(sum("write_off_amount"), sales) : null,
+        knownSum("input_disposal_amount"), knownSum("discount_amount"),
+        knownSum("discount_amount") !== null && sales > 0 ? ratio(sum("discount_amount"), sales) : null,
+        knownSum("total_cost_amount"), knownSum("total_cost_amount") !== null && sales > 0
+          ? ratio(sum("total_cost_amount"), sales) : null,
+        knownSum("total_sales") !== null && knownSum("staff_hours") !== null && hours > 0
+          ? Math.round(sales / hours) : null, knownSum("staff_hours"),
       ]);
+    reportSheet(workbook, "Mục tiêu KPI", "MỤC TIÊU VẬN HÀNH", `${dateVn(from)} – ${dateVn(to)}`, [
+      { title: "Chỉ tiêu", kind: "text" }, { title: "Mục tiêu", kind: "text" },
+    ], [
+      ["% Disposal", "≤ 0,80%"], ["% Discount", "≤ 0,80%"],
+      ["% Total chi phí", "≤ 1,60%"], ["Productivity", "≥ 1.100.000 đ/giờ"],
+      ["Kiểm kê Fresh", "1,75%"], ["Kiểm kê Ambient", "0,35%"],
+    ]);
+    const registers = await database.query<{
+      register_date: string; doc_no: string | null; store_code: string; status: string;
+      starting_drawer: string | null; ending_drawer: string | null;
+      net_cash_receipt: string | null; qr_pay_total: string | null;
+      voucher_total: string | null; total_sales: string | null; remarks: string | null;
+    }>(
+      `SELECT reg.register_date::TEXT, reg.doc_no, store.store_code, reg.status,
+              reg.starting_drawer, reg.ending_drawer, reg.net_cash_receipt,
+              reg.qr_pay_total, reg.voucher_total, reg.total_sales, reg.remarks
+       FROM store_cash_registers AS reg JOIN stores AS store ON store.id = reg.store_id
+       WHERE reg.is_ebt_daily AND reg.register_date BETWEEN $1::DATE AND $2::DATE
+         AND ($3::UUID IS NULL OR reg.store_id = $3)
+       ORDER BY reg.register_date, store.store_code`,
+      [from, to, scope],
+    );
+    reportSheet(workbook, "Store Cash Registers", "STORE CASH REGISTERS", `${dateVn(from)} – ${dateVn(to)}`, [
+      { title: "Date", kind: "text" }, { title: "Store", kind: "text" },
+      { title: "No.", kind: "text" }, { title: "Status", kind: "text" },
+      { title: "Starting Drawer", kind: "money" }, { title: "Ending Drawer", kind: "money" },
+      { title: "Net Cash Receipt", kind: "money" }, { title: "QR Pay", kind: "money" },
+      { title: "Voucher", kind: "money" }, { title: "Total Sales", kind: "money" },
+      { title: "Remarks", kind: "text" },
+    ], registers.rows.map((row) => [
+      dateVn(row.register_date), row.store_code, row.doc_no, row.status,
+      numeric(row.starting_drawer), numeric(row.ending_drawer), numeric(row.net_cash_receipt),
+      numeric(row.qr_pay_total), numeric(row.voucher_total), numeric(row.total_sales), row.remarks,
+    ]));
     reportSheet(workbook, "Báo cáo tuần", "BÁO CÁO BÁN HÀNG THEO TUẦN",
       `${dateVn(weekly.week_start)} – ${dateVn(weekly.week_end)}`, [
         { title: "Ngày", kind: "text" }, { title: "Doanh thu tuần này", kind: "money" },
@@ -800,10 +896,10 @@ export function createSalesReportRouter(database: Database) {
         { title: "Số khách", kind: "number" }, { title: "Số lượng bán", kind: "number" },
       ], weekly.days.map((row) => [
         dateVn(row.date), row.total_sales, row.last_week_sales, row.wow_pct === null ? null : row.wow_pct / 100,
-        row.write_off_amount, row.discount_amount, Number(row.customer_count), Number(row.items_sold_count),
+        row.write_off_amount, row.discount_amount, row.customer_count, Number(row.items_sold_count),
       ]), [
         "Tổng cộng", weekly.current_week.total_sales, weekly.last_week.total_sales,
-        weekly.last_week.total_sales === 0 ? null
+        weekly.last_week.total_sales === null || weekly.current_week.total_sales === null || weekly.last_week.total_sales === 0 ? null
           : (weekly.current_week.total_sales - weekly.last_week.total_sales) / weekly.last_week.total_sales,
         weekly.current_week.write_off_amount, weekly.current_week.discount_amount,
         weekly.current_week.customer_count, weekly.current_week.items_sold_count,

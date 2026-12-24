@@ -536,6 +536,7 @@ export function createPosRouter(database: Database) {
               CASE WHEN BOOL_OR(reg.status = 'Open') THEN 'Open' ELSE 'Closed' END AS status
        FROM (SELECT $1::UUID AS store_id) AS target
        LEFT JOIN store_cash_registers AS reg ON reg.store_id = target.store_id AND reg.register_date = ${localDateSql()}
+         AND NOT reg.is_ebt_daily
        LEFT JOIN LATERAL (
          SELECT SUM(amount) AS total, SUM(discount_amount) AS discount_total, SUM(qty) AS qty,
                 SUM(amount) FILTER (WHERE payment_method = 'CASH') AS cash_total,
@@ -584,7 +585,7 @@ export function createPosRouter(database: Database) {
               closure.ending_drawer_counted::TEXT, closure.closed_at
        FROM (SELECT $1::UUID AS store_id) AS target
        LEFT JOIN store_cash_registers AS reg ON reg.store_id = target.store_id
-          AND reg.register_date = ${localDateSql()}
+          AND reg.register_date = ${localDateSql()} AND NOT reg.is_ebt_daily
        LEFT JOIN store_day_closures AS closure ON closure.store_id = target.store_id
           AND closure.register_date = ${localDateSql()}
        LEFT JOIN LATERAL (
@@ -645,7 +646,7 @@ export function createPosRouter(database: Database) {
         `UPDATE store_cash_registers
          SET voucher_total = CASE WHEN pos_terminal = 'MS' THEN $2 ELSE voucher_total END,
              status = 'Closed', closed_by = $3, closed_at = NOW(), updated_at = NOW()
-         WHERE store_id = $1 AND register_date = ${localDateSql()}`,
+         WHERE store_id = $1 AND register_date = ${localDateSql()} AND NOT is_ebt_daily`,
         [storeId, body.voucher_total, request.principal!.id],
       );
       await client.query(
