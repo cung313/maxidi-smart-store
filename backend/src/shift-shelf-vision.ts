@@ -15,37 +15,89 @@ const targetSchema = z.object({
 });
 type Target = z.infer<typeof targetSchema>;
 const targetsSchema = z.array(targetSchema).min(1).max(100);
+
+const aiPluSchema = z
+  .union([z.string(), z.number()])
+  .transform((value) => String(value).trim())
+  .transform((value) => (value.length > 0 ? value : null))
+  .nullable()
+  .optional();
+
 const aiSchema = z.object({
-  summary: z.string().max(4000),
-  shelf_fill_percent: z.number().finite().min(0).max(100),
+  summary: z.string().max(4000).default(""),
+  shelf_fill_percent: z.coerce.number().finite().min(0).max(100).default(0),
   items: z.array(z.object({
-    product_name: z.string(),
-    plu: z.string().nullable().optional(),
-    current_layers: z.number().finite().min(0).max(1000),
-    confidence: z.number().finite().min(0).max(1),
-    note: z.string().max(2000),
+    product_name: z.string().default(""),
+    plu: aiPluSchema,
+    current_layers: z.coerce.number().finite().min(0).max(1000),
+    confidence: z.coerce.number().finite().min(0).max(1).default(0.5),
+    note: z.string().max(2000).default(""),
   })).max(100),
 });
 
+function extractJsonObject(text: string): string {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  if (cleaned.startsWith("{") && cleaned.endsWith("}")) return cleaned;
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start >= 0 && end > start) return cleaned.slice(start, end + 1);
+  return cleaned;
+}
+
+function sanitizeErrorMessage(error: unknown, apiKey?: string): string {
+  const redact = (value: string) => {
+    let text = value.replace(/\s+/g, " ").trim();
+    if (apiKey) text = text.split(apiKey).join("[REDACTED]");
+    return text.slice(0, 220);
+  };
+  if (error instanceof z.ZodError) {
+    return "Cấu trúc JSON Gemini trả về không đúng định dạng";
+  }
+  if (error instanceof SyntaxError) {
+    return "Phản hồi từ Gemini không phải JSON hợp lệ";
+  }
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError") {
+      return "Hết thời gian chờ phản hồi từ Gemini (60s)";
+    }
+    return redact(error.message || "Lỗi không xác định từ Gemini");
+  }
+  return "Không thể phân tích ảnh bằng Gemini";
+}
+
 export function parseGeminiResult(text: string, targets: Target[]) {
-  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  const result = aiSchema.parse(JSON.parse(cleaned));
-  const normalized = (name: string) => name.trim().toLocaleLowerCase("vi");
+  const jsonText = extractJsonObject(text);
+  const result = aiSchema.parse(JSON.parse(jsonText));
+  const normalized = (name: string) => name.trim().toLocaleLowerCase("vi").replace(/\s+/g, " ");
   const used = new Set<number>();
   const items = targets.map((target) => {
-    const matches = result.items.map((item, index) => ({ item, index })).filter(({ item }) =>
-      (target.plu && item.plu === target.plu) || normalized(item.product_name) === normalized(target.product_name));
-    if (matches.length !== 1 || used.has(matches[0]!.index)) {
-      throw new Error("Gemini không trả kết quả duy nhất cho từng sản phẩm");
+    const targetPlu = target.plu?.trim() || null;
+    const byPlu = targetPlu
+      ? result.items
+          .map((item, index) => ({ item, index }))
+          .filter(({ item, index }) => !used.has(index) && item.plu === targetPlu)
+      : [];
+    const byName = result.items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item, index }) => !used.has(index) && normalized(item.product_name) === normalized(target.product_name));
+    const matches = byPlu.length > 0 ? byPlu : byName;
+    if (matches.length !== 1) {
+      throw new Error(`Gemini không trả kết quả duy nhất cho: ${target.product_name}`);
     }
-    const { item, index } = matches[0]!;
-    used.add(index);
-    const missing = Math.max(0, target.target_layers - item.current_layers);
+    const chosen = matches[0]!;
+    used.add(chosen.index);
+    const currentLayers = Math.max(0, Math.min(1000, chosen.item.current_layers));
+    const missing = Math.max(0, target.target_layers - currentLayers);
     return {
-      product_name: target.product_name, plu: target.plu ?? null,
-      reference_layers: target.target_layers, current_layers: item.current_layers,
-      missing_layers: missing, suggested_order_qty: Math.ceil(missing),
-      uom: target.uom, confidence: item.confidence, note: item.note,
+      product_name: target.product_name,
+      plu: targetPlu,
+      reference_layers: target.target_layers,
+      current_layers: currentLayers,
+      missing_layers: missing,
+      suggested_order_qty: Math.ceil(missing),
+      uom: target.uom,
+      confidence: chosen.item.confidence,
+      note: chosen.item.note,
     };
   });
   return { summary: result.summary, shelf_fill_percent: result.shelf_fill_percent, items };
@@ -230,7 +282,7 @@ export function createShiftShelfVisionRouter(database: Database) {
     const plan = plans.rows[0];
     if (!plan?.image_data) throw new HttpError(400, "Chưa có ảnh mẫu đầy kệ; vui lòng yêu cầu MS tải ảnh mẫu trước", "PLANOGRAM_IMAGE_REQUIRED");
     const targets = targetsSchema.parse(plan.target_config_json);
-    const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+    const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
     if (!/^[a-zA-Z0-9._-]+$/.test(model)) throw new HttpError(503, "Tên mô hình Gemini không hợp lệ", "GEMINI_UNAVAILABLE");
     try {
       const api = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
@@ -239,38 +291,75 @@ export function createShiftShelfVisionRouter(database: Database) {
         signal: AbortSignal.timeout(60_000),
         body: JSON.stringify({
           contents: [{ parts: [
-            { text: `So sánh ảnh 1 (mẫu đầy kệ) với ảnh 2 (cuối ca). Với mỗi sản phẩm trong định mức, trả JSON gồm summary tiếng Việt, shelf_fill_percent (0-100), items chứa product_name, plu, current_layers, confidence (0-1), note. Trả đủ từng sản phẩm, giữ nguyên tên. Định mức: ${JSON.stringify(targets)}` },
+            {
+              text:
+                "Bạn là chuyên gia kiểm kê kệ siêu thị Việt Nam. Hãy so sánh Ảnh 1 (mẫu đầy kệ) với Ảnh 2 (báo cáo cuối ca). " +
+                "Quy tắc đếm: CHỈ đếm số tầng thùng/khay/lốc đầy đủ xếp chồng theo chiều dọc ở Ảnh 2; KHÔNG đếm hàng lon/chai rời nhô lên trên thành 1 tầng riêng. " +
+                "Trả về duy nhất 1 object JSON hợp lệ gồm: summary (tiếng Việt ngắn gọn), shelf_fill_percent (0-100), items (mảng chứa ĐÚNG 1 phần tử cho MỖI sản phẩm trong định mức, giữ nguyên chính xác plu và product_name, kèm current_layers là số nguyên tầng đang có ở Ảnh 2, confidence 0-1, note ngắn tiếng Việt). " +
+                `Định mức: ${JSON.stringify(targets)}`,
+            },
             { inline_data: { mime_type: plan.mime_type, data: (plan.image_data as Buffer).toString("base64") } },
             { inline_data: { mime_type: report.mime_type, data: (report.image_data as Buffer).toString("base64") } },
           ] }],
           generationConfig: { responseMimeType: "application/json" },
         }),
       });
-      if (!api.ok) throw new Error("Gemini trả về lỗi");
-      const payload = await api.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
-      const text = payload.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("");
-      if (!text) throw new Error("Gemini không trả kết quả");
+      if (!api.ok) {
+        const rawErr = await api.text().catch(() => "");
+        let statusText = "";
+        let detailText = "";
+        try {
+          const parsedErr = JSON.parse(rawErr) as { error?: { status?: string; message?: string } };
+          if (parsedErr.error?.status) statusText = ` (${parsedErr.error.status})`;
+          if (parsedErr.error?.message) detailText = `: ${parsedErr.error.message}`;
+        } catch {
+          if (rawErr) detailText = `: ${rawErr}`;
+        }
+        throw new Error(`Gemini HTTP ${api.status}${statusText}${detailText}`);
+      }
+      const payload = await api.json() as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+      };
+      const text = payload.candidates?.[0]?.content?.parts
+        ?.filter((part) => !part.thought && typeof part.text === "string")
+        .map((part) => part.text ?? "")
+        .join("") ?? "";
+      if (!text.trim()) throw new Error("Gemini không trả nội dung văn bản");
       const analysis = parseGeminiResult(text, targets);
+      const plus = targets.map((t) => t.plu).filter((plu): plu is string => typeof plu === "string" && plu.length > 0);
+      const names = targets.map((t) => t.product_name.toLocaleLowerCase("vi"));
       const products = await database.query<{ id: string; plu: string; name: string; cost_price: string }>(
         "SELECT id, plu, name, cost_price FROM products WHERE is_active = TRUE AND (plu = ANY($1::text[]) OR lower(name) = ANY($2::text[]))",
-        [targets.map((t) => t.plu).filter(Boolean), targets.map((t) => t.product_name.toLowerCase())],
+        [plus, names],
       );
       const matched = new Set<string>();
       const items = analysis.items.map((item) => {
-        const matches = products.rows.filter((product) => item.plu ? product.plu === item.plu : product.name.toLowerCase() === item.product_name.toLowerCase());
+        const itemPlu = item.plu?.trim() || null;
+        const matches = products.rows.filter((product) =>
+          itemPlu
+            ? product.plu.trim() === itemPlu
+            : product.name.trim().toLocaleLowerCase("vi") === item.product_name.trim().toLocaleLowerCase("vi"),
+        );
         const product = matches.length === 1 && !matched.has(matches[0]!.id) ? matches[0] : undefined;
         if (product) matched.add(product.id);
         return { ...item, plu: product?.plu ?? item.plu, product_id: product?.id ?? null, unit_price: product?.cost_price ?? null };
       });
       const result = { ...analysis, items };
-      const saved = await database.query("UPDATE shift_shelf_reports SET analysis_status = 'ANALYZED', analysis_result_json = $2, error_message = NULL, analyzed_at = NOW() WHERE id = $1 AND expires_at > NOW() RETURNING id", [report.id, JSON.stringify(result)]);
+      const saved = await database.query(
+        "UPDATE shift_shelf_reports SET analysis_status = 'ANALYZED', analysis_result_json = $2, error_message = NULL, analyzed_at = NOW() WHERE id = $1 AND expires_at > NOW() RETURNING id",
+        [report.id, JSON.stringify(result)],
+      );
       if (!saved.rowCount) throw new HttpError(404, "Báo cáo đã hết hạn", "NOT_FOUND");
       res.json(result);
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      console.error("Shift shelf analysis failed");
-      await database.query("UPDATE shift_shelf_reports SET analysis_status = 'FAILED', analysis_result_json = NULL, error_message = $2, analyzed_at = NOW() WHERE id = $1", [report.id, "Không thể phân tích ảnh bằng Gemini"]);
-      throw new HttpError(502, "Không thể phân tích ảnh bằng Gemini; vui lòng thử lại", "GEMINI_ERROR");
+      const safeMessage = sanitizeErrorMessage(error, key);
+      console.error("Shift shelf analysis failed:", safeMessage);
+      await database.query(
+        "UPDATE shift_shelf_reports SET analysis_status = 'FAILED', analysis_result_json = NULL, error_message = $2, analyzed_at = NOW() WHERE id = $1",
+        [report.id, safeMessage],
+      );
+      throw new HttpError(502, safeMessage, "GEMINI_ERROR");
     }
   });
 
