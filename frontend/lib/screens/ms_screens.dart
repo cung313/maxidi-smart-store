@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -842,6 +843,8 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
   final List<Json> _cachedRows = [];
   late Future<List<Json>> _rows;
   List<String> _dispos = [];
+  final _vScroll = ScrollController();
+  final _hScroll = ScrollController();
 
   @override
   void initState() {
@@ -851,6 +854,8 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
 
   @override
   void dispose() {
+    _vScroll.dispose();
+    _hScroll.dispose();
     _searchTimer?.cancel();
     _search.dispose();
     super.dispose();
@@ -1072,97 +1077,162 @@ class _ShelfScreenState extends ConsumerState<ShelfScreen> {
             if (rows.isEmpty) {
               return const Center(child: Text('Không có dữ liệu tồn kệ.'));
             }
-            return SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-              scrollDirection: Axis.horizontal,
-              child: DataTable(
-                columns: const [
-                  DataColumn(label: Text('Mã PLU')),
-                  DataColumn(label: Text('Tên sản phẩm')),
-                  DataColumn(label: Text('Dispo')),
-                  DataColumn(label: Text('UoM')),
-                  DataColumn(label: Text('Qty/UoM'), numeric: true),
-                  DataColumn(label: Text('Tồn kệ'), numeric: true),
-                  DataColumn(label: Text('Min/Max'), numeric: true),
-                  DataColumn(label: Text('Giá bán'), numeric: true),
-                  DataColumn(label: Text('Trạng thái')),
-                  DataColumn(label: Text('%')),
-                  DataColumn(label: Text('Đang về'), numeric: true),
-                  DataColumn(label: Text('Cấu hình')),
-                ],
-                rows: [
-                  for (final row in rows)
-                    DataRow(
-                      cells: [
-                        DataCell(Text(textOf(row, 'plu'))),
-                        DataCell(
-                          Text(
-                            textOf(row, 'name', textOf(row, 'product_name')),
-                          ),
-                        ),
-                        DataCell(Text(textOf(row, 'dispo_code'))),
-                        DataCell(Text(textOf(row, 'uom'))),
-                        DataCell(
-                          Text(numberOf(row, 'qty_per_uom', 1).toString()),
-                        ),
-                        DataCell(Text(numberOf(row, 'current_qty').toString())),
-                        DataCell(
-                          Text(
-                            '${numberOf(row, 'min_qty')} / ${numberOf(row, 'max_qty')}',
-                          ),
-                        ),
-                        DataCell(Text(money(numberOf(row, 'selling_price')))),
-                        DataCell(
-                          Chip(
-                            label: Text(textOf(row, 'status_color')),
-                            visualDensity: VisualDensity.compact,
-                            backgroundColor: _statusTint(
-                              textOf(row, 'status_color'),
-                            ),
-                          ),
-                        ),
-                        DataCell(
-                          SizedBox(
-                            width: 132,
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: ShelfStockBar(
-                                    currentQty: numberOf(row, 'current_qty'),
-                                    maxQty: numberOf(row, 'max_qty'),
-                                    minQty: numberOf(row, 'min_qty'),
-                                    inTransitQty: numberOf(
-                                      row,
-                                      'in_transit_qty',
+return ScrollConfiguration(
+              behavior: ScrollConfiguration.of(context).copyWith(
+                dragDevices: {
+                  PointerDeviceKind.touch,
+                  PointerDeviceKind.mouse,
+                  PointerDeviceKind.trackpad,
+                },
+              ),
+              child: Scrollbar(
+                controller: _vScroll,
+                thumbVisibility: true,
+                interactive: true,
+                notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                child: Scrollbar(
+                  controller: _hScroll,
+                  thumbVisibility: true,
+                  interactive: true,
+                  notificationPredicate: (n) =>
+                      n.metrics.axis == Axis.horizontal,
+                  child: SingleChildScrollView(
+                    controller: _hScroll,
+                    primary: false,
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: SingleChildScrollView(
+                      controller: _vScroll,
+                      primary: false,
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: DataTable(
+                        columnSpacing: 12,
+                        horizontalMargin: 12,
+                        headingRowHeight: 40,
+                        dataRowMinHeight: 38,
+                        dataRowMaxHeight: 44,
+                        columns: const [
+                          DataColumn(label: Text('Mã PLU')),
+                          DataColumn(label: Text('Tên sản phẩm')),
+                          DataColumn(label: Text('Dispo')),
+                          DataColumn(label: Text('UoM')),
+                          DataColumn(label: Text('Qty/UoM'), numeric: true),
+                          DataColumn(label: Text('Tồn kệ'), numeric: true),
+                          DataColumn(label: Text('Min/Max'), numeric: true),
+                          DataColumn(label: Text('Giá bán'), numeric: true),
+                          DataColumn(label: Text('Trạng thái')),
+                          DataColumn(label: Text('%')),
+                          DataColumn(label: Text('Đang về'), numeric: true),
+                          DataColumn(label: Text('Cấu hình')),
+                        ],
+                        rows: [
+                          for (final row in rows)
+                            DataRow(
+                              cells: [
+                                DataCell(Text(textOf(row, 'plu'))),
+                                DataCell(
+                                  SizedBox(
+                                    width: 200,
+                                    child: Tooltip(
+                                      message: textOf(
+                                        row,
+                                        'name',
+                                        textOf(row, 'product_name'),
+                                      ),
+                                      child: Text(
+                                        textOf(
+                                          row,
+                                          'name',
+                                          textOf(row, 'product_name'),
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
                                     ),
-                                    qtyPerUom: numberOf(row, 'qty_per_uom', 1),
-                                    uom: textOf(row, 'uom'),
-                                    status: textOf(row, 'status_color'),
                                   ),
                                 ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  numberOf(row, 'max_qty') <= 0
-                                      ? '—'
-                                      : '${(numberOf(row, 'current_qty') / numberOf(row, 'max_qty') * 100).round()}%',
+                                DataCell(Text(textOf(row, 'dispo_code'))),
+                                DataCell(Text(textOf(row, 'uom'))),
+                                DataCell(
+                                  Text(
+                                    numberOf(row, 'qty_per_uom', 1).toString(),
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(numberOf(row, 'current_qty').toString()),
+                                ),
+                                DataCell(
+                                  Text(
+                                    '${numberOf(row, 'min_qty')} / ${numberOf(row, 'max_qty')}',
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(money(numberOf(row, 'selling_price'))),
+                                ),
+                                DataCell(
+                                  Chip(
+                                    label: Text(textOf(row, 'status_color')),
+                                    visualDensity: VisualDensity.compact,
+                                    backgroundColor: _statusTint(
+                                      textOf(row, 'status_color'),
+                                    ),
+                                  ),
+                                ),
+                                DataCell(
+                                  SizedBox(
+                                    width: 112,
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: ShelfStockBar(
+                                            currentQty: numberOf(
+                                              row,
+                                              'current_qty',
+                                            ),
+                                            maxQty: numberOf(row, 'max_qty'),
+                                            minQty: numberOf(row, 'min_qty'),
+                                            inTransitQty: numberOf(
+                                              row,
+                                              'in_transit_qty',
+                                            ),
+                                            qtyPerUom: numberOf(
+                                              row,
+                                              'qty_per_uom',
+                                              1,
+                                            ),
+                                            uom: textOf(row, 'uom'),
+                                            status: textOf(row, 'status_color'),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          numberOf(row, 'max_qty') <= 0
+                                              ? '—'
+                                              : '${(numberOf(row, 'current_qty') / numberOf(row, 'max_qty') * 100).round()}%',
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(
+                                    numberOf(row, 'in_transit_qty').toString(),
+                                  ),
+                                ),
+                                DataCell(
+                                  IconButton(
+                                    tooltip: 'Sửa Min/Max',
+                                    onPressed: () => _edit(row),
+                                    icon: const Icon(Icons.tune),
+                                  ),
                                 ),
                               ],
                             ),
-                          ),
-                        ),
-                        DataCell(
-                          Text(numberOf(row, 'in_transit_qty').toString()),
-                        ),
-                        DataCell(
-                          IconButton(
-                            tooltip: 'Sửa Min/Max',
-                            onPressed: () => _edit(row),
-                            icon: const Icon(Icons.tune),
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                ],
+                  ),
+                ),
               ),
             );
           },
@@ -2963,17 +3033,24 @@ class _WarehouseOrdersTabState extends ConsumerState<_WarehouseOrdersTab> {
                         ),
                       DataCell(
                         FilledButton.tonal(
-                          onPressed:
-                              const [
-                                    'IN_TRANSIT',
-                                    'SENT_TO_WH',
-                                    'SHIPPING',
-                                    'DELIVERED',
-                                  ].contains(row['status']) &&
-                                  row['received_at'] == null
+                          onPressed: const [
+                            'IN_TRANSIT',
+                            'SENT_TO_WH',
+                            'SHIPPING',
+                            'DELIVERED',
+                            'RECEIVED_OK',
+                            'RECEIVED_ISSUE',
+                          ].contains(textOf(row, 'status'))
                               ? () => _receive(row)
                               : null,
-                          child: const Text('Kiểm nhận'),
+                          child: Text(
+                            const [
+                              'RECEIVED_OK',
+                              'RECEIVED_ISSUE',
+                            ].contains(textOf(row, 'status'))
+                                ? 'Báo sai sót'
+                                : 'Kiểm nhận',
+                          ),
                         ),
                       ),
                     ],
@@ -3015,13 +3092,13 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
     super.initState();
     for (final line in widget.lines) {
       final id = textOf(line, 'product_id');
-      _received[id] = TextEditingController(
-        text:
-            (numberOf(line, 'expected_retail_qty') -
-                    numberOf(line, 'actual_received_retail_qty'))
-                .clamp(0, double.infinity)
-                .toString(),
-      );
+      final actual = numberOf(line, 'actual_received_retail_qty');
+      final expected = numberOf(line, 'expected_retail_qty');
+      final initial = actual > 0 ? actual : expected;
+      final formatted = initial.truncateToDouble() == initial
+          ? initial.toInt().toString()
+          : initial.toString();
+      _received[id] = TextEditingController(text: formatted);
       _damaged[id] = TextEditingController(text: '0');
       _lineNotes[id] = TextEditingController();
     }
