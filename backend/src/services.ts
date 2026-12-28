@@ -116,8 +116,8 @@ export async function lockWarehouseOrder(client: DbClient, storeId: string, orde
     [orderId, storeId],
   );
   if (!order.rows[0]) throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
-  if (order.rows[0].received_at || !["SENT_TO_WH", "IN_TRANSIT", "SHIPPING", "DELIVERED"].includes(order.rows[0].status)) {
-    throw new HttpError(409, "Warehouse order is not in transit", "INVALID_ORDER_STATE");
+  if (!["SENT_TO_WH", "IN_TRANSIT", "SHIPPING", "DELIVERED", "RECEIVED_OK", "RECEIVED_ISSUE"].includes(order.rows[0].status)) {
+    throw new HttpError(409, "Đơn hàng chưa giao hoặc đã bị hủy nên chưa thể kiểm nhận/báo sai sót", "INVALID_ORDER_STATE");
   }
   if (order.rows[0].status === "DELIVERED" && !await deliveryMigrationReady(client)) {
     throw new HttpError(409, "Delivered order requires migration and legacy receipt review", "MIGRATION_REQUIRED");
@@ -152,15 +152,80 @@ export async function autoDeliverWarehouseOrders(database: Pick<Database, "query
     return false;
   }
   deliveryMigrationWarningLogged = false;
+  // Tự động chuyển các đơn đã giao hoặc hết ngày giao dự kiến (giờ VN) sang RECEIVED_OK
+  // và cộng tồn kho nguyên tử đúng 1 lần (chống cộng đúp kể cả khi nhiều request chạy song song).
   await database.query(
-    `UPDATE warehouse_orders
-     SET status = 'DELIVERED',
-         delivered_at = COALESCE(delivered_at, ((expected_delivery_date + 1)::timestamp
-           AT TIME ZONE 'Asia/Ho_Chi_Minh') - INTERVAL '1 microsecond')
-     WHERE status IN ('PENDING', 'SENT_TO_WH', 'IN_TRANSIT', 'SHIPPING')
-       AND received_at IS NULL
-       AND expected_delivery_date < (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
-       AND ($1::uuid IS NULL OR store_id = $1)`,
+    `WITH updated_orders AS (
+       UPDATE warehouse_orders
+       SET status = 'RECEIVED_OK',
+           delivered_at = COALESCE(
+             delivered_at,
+             ((expected_delivery_date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh') - INTERVAL '1 microsecond'
+           ),
+           received_at = COALESCE(received_at, NOW()),
+           note = CASE
+             WHEN note IS NULL OR btrim(note) = '' THEN 'Tự động nhập kho khi hết ngày giao dự kiến'
+             ELSE note
+           END
+       WHERE status IN ('PENDING', 'SENT_TO_WH', 'IN_TRANSIT', 'SHIPPING', 'DELIVERED')
+         AND received_at IS NULL
+         AND (
+           status = 'DELIVERED'
+           OR expected_delivery_date < (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+         )
+         AND ($1::uuid IS NULL OR store_id = $1)
+       RETURNING id, store_id, created_by, po_code
+     ),
+     order_deltas AS (
+       SELECT
+         o.id AS wh_order_id,
+         o.store_id,
+         o.created_by,
+         o.po_code,
+         i.id AS item_id,
+         i.product_id,
+         GREATEST(i.expected_retail_qty - i.actual_received_retail_qty, 0) AS delta_qty
+       FROM updated_orders AS o
+       JOIN warehouse_order_items AS i ON i.wh_order_id = o.id
+     ),
+     updated_items AS (
+       UPDATE warehouse_order_items AS i
+       SET actual_received_retail_qty = i.expected_retail_qty,
+           item_status = 'MATCHED'
+       FROM order_deltas AS d
+       WHERE i.id = d.item_id
+       RETURNING i.id
+     ),
+     product_deltas AS (
+       SELECT store_id, product_id, SUM(delta_qty) AS total_delta
+       FROM order_deltas
+       WHERE delta_qty > 0
+       GROUP BY store_id, product_id
+     ),
+     upserted_stock AS (
+       INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
+       SELECT store_id, product_id, total_delta
+       FROM product_deltas
+       ON CONFLICT (store_id, product_id) DO UPDATE
+         SET current_qty = store_shelf_inventory.current_qty + EXCLUDED.current_qty,
+             updated_at = NOW()
+       RETURNING store_id, product_id, current_qty
+     )
+     INSERT INTO inventory_history
+       (store_id, product_id, change_type, qty_change, qty_after, reference_id, note, created_by)
+     SELECT
+       d.store_id,
+       d.product_id,
+       'WH_RECEIVE',
+       d.delta_qty,
+       s.current_qty,
+       d.wh_order_id,
+       'Tự động cộng tồn kho đơn ' || d.po_code,
+       d.created_by
+     FROM order_deltas AS d
+     JOIN upserted_stock AS s
+       ON s.store_id = d.store_id AND s.product_id = d.product_id
+     WHERE d.delta_qty > 0`,
     [storeId ?? null],
   );
   return true;
@@ -187,9 +252,16 @@ export async function receiveWarehouseOrder(
        ORDER BY product_id FOR UPDATE`,
       [order.id],
     );
-    if (orderItems.rows.some((item) => Number(item.actual_received_retail_qty) !== 0)) {
-      throw new HttpError(409, "Warehouse order has existing receipt quantities and requires review", "RECEIPT_REQUIRES_REVIEW");
-    }
+    const prevHistory = await client.query<{ product_id: string; prev_good_qty: string }>(
+      `SELECT product_id, COALESCE(SUM(qty_change), 0)::TEXT AS prev_good_qty
+       FROM inventory_history
+       WHERE reference_id = $1 AND change_type = 'WH_RECEIVE'
+       GROUP BY product_id`,
+      [order.id],
+    );
+    const prevGoodByProduct = new Map(
+      prevHistory.rows.map((row) => [row.product_id, Number(row.prev_good_qty)]),
+    );
     const received = new Map(input.items.map((item) => [item.productId, item]));
     if (received.size !== orderItems.rowCount || orderItems.rows.some((item) => !received.has(item.product_id))) {
       throw new HttpError(400, "Provide one receipt result for every order line", "INVALID_RECEIPT");
@@ -231,7 +303,10 @@ export async function receiveWarehouseOrder(
          WHERE id = $1`,
         [line.id, totalReceived, receipt.damagedQty],
       );
-      if (receipt.receivedQty > 0) {
+      // Chỉ cộng/trừ phần chênh lệch (delta) so với số lượng đã cộng tồn kho trước đó.
+      const prevGood = prevGoodByProduct.get(line.product_id) ?? 0;
+      const deltaQty = Number((receipt.receivedQty - prevGood).toFixed(4));
+      if (deltaQty !== 0) {
         await client.query(
           `INSERT INTO store_shelf_inventory (store_id, product_id, current_qty)
            VALUES ($1, $2, 0)
@@ -248,7 +323,7 @@ export async function receiveWarehouseOrder(
            SET current_qty = current_qty + $3, updated_at = NOW()
            WHERE store_id = $1 AND product_id = $2
            RETURNING current_qty`,
-          [input.storeId, line.product_id, receipt.receivedQty],
+          [input.storeId, line.product_id, deltaQty],
         );
         await client.query(
           `INSERT INTO inventory_history
@@ -257,10 +332,10 @@ export async function receiveWarehouseOrder(
           [
             input.storeId,
             line.product_id,
-            receipt.receivedQty,
+            deltaQty,
             stock.rows[0]!.current_qty,
             order.id,
-            receipt.note ?? input.note ?? "Warehouse receipt",
+            receipt.note ?? input.note ?? (prevGood > 0 ? "Điều chỉnh kiểm nhận sai sót" : "Warehouse receipt"),
             input.userId,
           ],
         );
@@ -268,7 +343,7 @@ export async function receiveWarehouseOrder(
     }
     const status = discrepancies.length > 0 ? "RECEIVED_ISSUE" : "RECEIVED_OK";
     await client.query(
-      "UPDATE warehouse_orders SET status = $2, received_at = NOW(), note = COALESCE($3, note) WHERE id = $1",
+      "UPDATE warehouse_orders SET status = $2, received_at = COALESCE(received_at, NOW()), note = COALESCE($3, note) WHERE id = $1",
       [order.id, status, input.note],
     );
     let reportId: string | null = null;
