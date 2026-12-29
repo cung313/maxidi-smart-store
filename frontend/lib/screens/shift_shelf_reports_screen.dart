@@ -943,20 +943,28 @@ class _ReportDialogState extends ConsumerState<_ReportDialog> {
                         DataCell(Text('${item['reference_layers']}')),
                         DataCell(Text('${item['current_layers']}')),
                         DataCell(Text('${item['missing_layers']}')),
-                        DataCell(SizedBox(
-                          width: 130,
-                          child: item['product_id'] == null
-                              ? const Text('—')
-                              : Row(children: [
-                                  Expanded(child: TextField(
-                                    controller: _quantities[textOf(item, 'product_id')],
-                                    keyboardType: TextInputType.number,
-                                    enabled: !_ordered && !_busy,
-                                  )),
-                                  const SizedBox(width: 4),
-                                  Text(textOf(item, 'uom')),
-                                ]),
-                        )),
+                       DataCell(SizedBox(
+  width: 195,
+  child: item['product_id'] == null
+      ? const Text('—')
+      : Row(children: [
+          SizedBox(
+            width: 64,
+            child: TextField(
+              controller: _quantities[textOf(item, 'product_id')],
+              keyboardType: TextInputType.number,
+              enabled: !_ordered && !_busy,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              textOf(item, 'uom'),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ]),
+)),
                         DataCell(Text('${(numberOf(item, 'confidence') * 100).toStringAsFixed(0)}%')),
                       ]),
                   ],
