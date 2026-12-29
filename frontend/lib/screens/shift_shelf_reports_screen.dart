@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -498,6 +499,60 @@ class _PlanDialogState extends ConsumerState<_PlanDialog> {
     }
   }
 
+  bool _hasDuplicateProduct(Json picked, {_TargetRow? ignoreRow}) {
+    final pickedPlu = textOf(picked, 'plu').trim();
+    final pickedName = textOf(picked, 'name').trim().toLowerCase();
+    return _rows.any((row) {
+      if (row == ignoreRow) return false;
+      final plu = row.plu.text.trim();
+      final name = row.name.text.trim().toLowerCase();
+      return (pickedPlu.isNotEmpty && plu == pickedPlu) ||
+          (pickedName.isNotEmpty && name == pickedName);
+    });
+  }
+
+  Future<void> _pickProductForRow(_TargetRow row) async {
+    final picked = await showDialog<Json>(
+      context: context,
+      builder: (_) => _ProductPickerDialog(initialQuery: row.name.text.trim()),
+    );
+    if (picked == null || !mounted) return;
+    if (_hasDuplicateProduct(picked, ignoreRow: row)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sản phẩm hoặc mã PLU này đã có trong danh sách.')),
+      );
+      return;
+    }
+    setState(() {
+      row.name.text = textOf(picked, 'name');
+      row.plu.text = textOf(picked, 'plu');
+      final uom = textOf(picked, 'uom').trim();
+      row.uom.text = uom.isEmpty ? 'THUNG' : uom;
+    });
+  }
+
+  Future<void> _addProductFromCatalog() async {
+    final picked = await showDialog<Json>(
+      context: context,
+      builder: (_) => const _ProductPickerDialog(),
+    );
+    if (picked == null || !mounted) return;
+    if (_hasDuplicateProduct(picked)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sản phẩm hoặc mã PLU này đã có trong danh sách.')),
+      );
+      return;
+    }
+    setState(() {
+      _rows.add(_TargetRow({
+        'product_name': textOf(picked, 'name'),
+        'plu': textOf(picked, 'plu'),
+        'target_layers': 1,
+        'uom': textOf(picked, 'uom').trim().isEmpty ? 'THUNG' : textOf(picked, 'uom').trim(),
+      }));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final preview = _image?.bytes ?? _existingImage;
@@ -505,12 +560,17 @@ class _PlanDialogState extends ConsumerState<_PlanDialog> {
       backgroundColor: Colors.white,
       title: Text(widget.plan == null ? 'Thêm khu kệ' : 'Chỉnh ảnh mẫu và định mức'),
       content: SizedBox(
-        width: 800,
+        width: 820,
         child: SingleChildScrollView(
+          padding: const EdgeInsets.only(top: 4),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             TextField(controller: _code, enabled: widget.plan == null, decoration: const InputDecoration(labelText: 'Mã khu kệ (A-Z, 0-9, _)')),
             TextField(controller: _name, decoration: const InputDecoration(labelText: 'Tên khu kệ')),
-            if (preview != null) Image.memory(preview, height: 160),
+            const SizedBox(height: 12),
+            if (preview != null) ...[
+              Image.memory(preview, height: 160),
+              const SizedBox(height: 8),
+            ],
             OutlinedButton.icon(
               onPressed: _busy ? null : () async {
                 final picked = await _pickImage(context, ImageSource.gallery);
@@ -519,13 +579,28 @@ class _PlanDialogState extends ConsumerState<_PlanDialog> {
               icon: const Icon(Icons.upload),
               label: const Text('Tải ảnh mẫu'),
             ),
-            const Text('Định mức: tên SKU, PLU (nếu có), tầng chuẩn và đơn vị'),
+            const SizedBox(height: 12),
+            const Text('Định mức: bấm biểu tượng kính lúp hoặc "Thêm từ danh mục" để chọn nhanh'),
+            const SizedBox(height: 4),
             for (final row in _rows)
               Padding(
                 key: ObjectKey(row),
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
-                  SizedBox(width: 210, child: TextField(controller: row.name, decoration: const InputDecoration(labelText: 'Tên SKU'))),
+                  SizedBox(
+                    width: 250,
+                    child: TextField(
+                      controller: row.name,
+                      decoration: InputDecoration(
+                        labelText: 'Tên SKU',
+                        suffixIcon: IconButton(
+                          tooltip: 'Tìm trong danh mục',
+                          icon: const Icon(Icons.search),
+                          onPressed: _busy ? null : () => _pickProductForRow(row),
+                        ),
+                      ),
+                    ),
+                  ),
                   SizedBox(width: 110, child: TextField(controller: row.plu, decoration: const InputDecoration(labelText: 'PLU'))),
                   SizedBox(width: 100, child: TextField(controller: row.layers, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Tầng chuẩn'))),
                   SizedBox(width: 100, child: TextField(controller: row.uom, decoration: const InputDecoration(labelText: 'Đơn vị'))),
@@ -536,7 +611,19 @@ class _PlanDialogState extends ConsumerState<_PlanDialog> {
                   ),
                 ]),
               ),
-            TextButton.icon(onPressed: () => setState(() => _rows.add(_TargetRow({}))), icon: const Icon(Icons.add), label: const Text('Thêm sản phẩm')),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.center, children: [
+              FilledButton.tonalIcon(
+                onPressed: _busy ? null : _addProductFromCatalog,
+                icon: const Icon(Icons.search),
+                label: const Text('Thêm từ danh mục'),
+              ),
+              TextButton.icon(
+                onPressed: _busy ? null : () => setState(() => _rows.add(_TargetRow({}))),
+                icon: const Icon(Icons.add),
+                label: const Text('Thêm dòng trống'),
+              ),
+            ]),
           ]),
         ),
       ),
@@ -547,7 +634,131 @@ class _PlanDialogState extends ConsumerState<_PlanDialog> {
     );
   }
 }
+class _ProductPickerDialog extends ConsumerStatefulWidget {
+  const _ProductPickerDialog({this.initialQuery = ''});
+  final String initialQuery;
 
+  @override
+  ConsumerState<_ProductPickerDialog> createState() => _ProductPickerDialogState();
+}
+
+class _ProductPickerDialogState extends ConsumerState<_ProductPickerDialog> {
+  late final TextEditingController _search;
+  Timer? _debounce;
+  List<Json> _items = [];
+  bool _loading = false;
+  String? _error;
+  int _requestId = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _search = TextEditingController(text: widget.initialQuery);
+    _load(widget.initialQuery);
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load(String query) async {
+    final reqId = ++_requestId;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final trimmed = query.trim();
+      final response = await ref.read(apiClientProvider).dio.get<List<dynamic>>(
+        '/api/planograms/product-options',
+        queryParameters: trimmed.isEmpty ? null : {'search': trimmed},
+      );
+      if (!mounted || reqId != _requestId) return;
+      setState(() {
+        _items = asJsonList(response.data);
+        _loading = false;
+      });
+    } on DioException catch (error) {
+      if (!mounted || reqId != _requestId) return;
+      setState(() {
+        _error = apiError(error);
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: Colors.white,
+      title: const Text('Chọn sản phẩm từ danh mục'),
+      content: SizedBox(
+        width: 560,
+        height: 430,
+        child: Column(
+          children: [
+            TextField(
+              controller: _search,
+              autofocus: true,
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.search),
+                hintText: 'Gõ tên (vd: ensure, susu, mi) hoặc mã PLU...',
+                border: const OutlineInputBorder(),
+                suffixIcon: _search.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Xóa từ khóa',
+                        icon: const Icon(Icons.clear),
+                        onPressed: () {
+                          _search.clear();
+                          _debounce?.cancel();
+                          _load('');
+                        },
+                      ),
+              ),
+              onChanged: (value) {
+                setState(() {});
+                _debounce?.cancel();
+                _debounce = Timer(const Duration(milliseconds: 280), () => _load(value));
+              },
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _error != null
+                      ? Center(child: Text(_error!, textAlign: TextAlign.center))
+                      : _items.isEmpty
+                          ? const Center(child: Text('Không tìm thấy sản phẩm phù hợp.'))
+                          : ListView.separated(
+                              itemCount: _items.length,
+                              separatorBuilder: (_, __) => const Divider(height: 1),
+                              itemBuilder: (_, index) {
+                                final item = _items[index];
+                                final uom = textOf(item, 'uom').trim().isEmpty
+                                    ? 'THUNG'
+                                    : textOf(item, 'uom').trim();
+                                return ListTile(
+                                  dense: true,
+                                  title: Text(textOf(item, 'name'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  subtitle: Text('PLU: ${textOf(item, 'plu')}  ·  Dispo: ${textOf(item, 'dispo_code')}  ·  Đơn vị: $uom'),
+                                  onTap: () => Navigator.pop(context, item),
+                                );
+                              },
+                            ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Đóng')),
+      ],
+    );
+  }
+}
 class _ReportDialog extends ConsumerStatefulWidget {
   const _ReportDialog({required this.report, required this.plan, required this.viewOnly});
   final Json report;
