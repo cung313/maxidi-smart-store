@@ -100,9 +100,16 @@ export function parseGeminiResult(text: string, targets: Target[]) {
       note: chosen.item.note,
     };
   });
-  return { summary: result.summary, shelf_fill_percent: result.shelf_fill_percent, items };
+const totalTarget = items.reduce((sum, item) => sum + item.reference_layers, 0);
+  const totalCapped = items.reduce(
+    (sum, item) => sum + Math.min(item.current_layers, item.reference_layers),
+    0,
+  );
+  const deterministicFillPercent = totalTarget > 0
+    ? Math.round((totalCapped / totalTarget) * 100)
+    : 0;
+  return { summary: result.summary, shelf_fill_percent: deterministicFillPercent, items };
 }
-
 export async function cleanupExpiredShiftReports(database: Pick<Database, "query">) {
   await database.query("SELECT cleanup_expired_shift_shelf_reports()");
 }
@@ -184,7 +191,22 @@ export function createShiftShelfVisionRouter(database: Database) {
     const result = await database.query(`SELECT ${fields} FROM shelf_planograms WHERE store_id = $1 ORDER BY zone_code`, [store]);
     res.json(result.rows);
   });
-
+router.get("/planograms/product-options", async (req, res) => {
+    manager(req);
+    const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 120) : "";
+    const result = await database.query(
+      `SELECT id, plu, name, dispo_code, uom, qty_per_uom
+       FROM products
+       WHERE is_active = TRUE
+         AND ($1::text IS NULL
+              OR plu ILIKE '%' || $1 || '%'
+              OR unaccent(LOWER(name)) LIKE unaccent(LOWER('%' || $1 || '%')))
+       ORDER BY name
+       LIMIT 50`,
+      [search || null],
+    );
+    res.json(result.rows);
+  });
   router.put("/planograms", imageUpload, async (req, res) => {
     manager(req);
     const input = req.body ?? {};
@@ -294,14 +316,17 @@ export function createShiftShelfVisionRouter(database: Database) {
             {
               text:
                 "Bạn là chuyên gia kiểm kê kệ siêu thị Việt Nam. Hãy so sánh Ảnh 1 (mẫu đầy kệ) với Ảnh 2 (báo cáo cuối ca). " +
-                "Quy tắc đếm: CHỈ đếm số tầng thùng/khay/lốc đầy đủ xếp chồng theo chiều dọc ở Ảnh 2; KHÔNG đếm hàng lon/chai rời nhô lên trên thành 1 tầng riêng. " +
-                "Trả về duy nhất 1 object JSON hợp lệ gồm: summary (tiếng Việt ngắn gọn), shelf_fill_percent (0-100), items (mảng chứa ĐÚNG 1 phần tử cho MỖI sản phẩm trong định mức, giữ nguyên chính xác plu và product_name, kèm current_layers là số nguyên tầng đang có ở Ảnh 2, confidence 0-1, note ngắn tiếng Việt). " +
+                "Quy tắc đếm: (1) Định vị từng sản phẩm đúng ô/khu vực tương ứng trên Ảnh 1 rồi mới đếm ở Ảnh 2; " +
+                "(2) Đếm TỪNG lớp thùng/khay/lốc xếp chồng theo chiều dọc kể cả khay màu sáng/màu khác nằm sát góc trên cùng; " +
+                "(3) KHÔNG đếm vài lon/chai/gói lẻ rời nhô lên trên thành 1 tầng riêng; " +
+                "(4) confidence phản ánh đúng mức độ rõ nét (0.4-0.7 nếu ảnh xa, bị lóa, che khuất hoặc nằm sát góc mép; chỉ >= 0.85 khi nhìn rất rõ từng lớp; KHÔNG gán cứng 0.95 cho tất cả). " +
+                "Trả về duy nhất 1 object JSON hợp lệ gồm: summary (tiếng Việt ngắn gọn), shelf_fill_percent (0-100), items (mảng chứa ĐÚNG 1 phần tử cho MỖI sản phẩm trong định mức, giữ nguyên chính xác plu và product_name, kèm current_layers là số nguyên tầng đang có ở Ảnh 2, confidence 0-1, note ngắn tiếng Việt giải thích nếu mờ/khuất). " +
                 `Định mức: ${JSON.stringify(targets)}`,
             },
             { inline_data: { mime_type: plan.mime_type, data: (plan.image_data as Buffer).toString("base64") } },
             { inline_data: { mime_type: report.mime_type, data: (report.image_data as Buffer).toString("base64") } },
           ] }],
-          generationConfig: { responseMimeType: "application/json" },
+          generationConfig: { responseMimeType: "application/json", temperature: 0 },
         }),
       });
       if (!api.ok) {
