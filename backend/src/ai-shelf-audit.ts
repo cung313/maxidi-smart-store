@@ -90,7 +90,9 @@ function isEmptyCartonLabel(name: string): boolean {
 
 function extractPlu(className: string): string | null {
   const match = className.trim().match(/^(\d{4,10})(?:_|$)/);
-  return match?.[1] ?? null;
+  const raw = match?.[1] ?? null;
+  if (raw === "3200039") return "320039";
+  return raw;
 }
 
 function toFiniteNumber(value: unknown, fallback = 0): number {
