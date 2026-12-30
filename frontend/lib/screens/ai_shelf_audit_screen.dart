@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../core/api_client.dart';
@@ -22,24 +23,37 @@ class AiShelfAuditScreen extends ConsumerStatefulWidget {
 class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
   final _picker = ImagePicker();
   final _quantities = <String, TextEditingController>{};
+
   XFile? _image;
   Uint8List? _imageBytes;
+  String _mimeType = 'image/jpeg';
   Json? _analysis;
+  Uint8List? _referenceImageBytes;
   Set<String> _selected = {};
+
   List<Json> _stores = [];
   String? _storeId;
+  List<Json> _planograms = [];
+  String _selectedZone = 'AUTO';
+
   double _confidence = 0.25;
   bool _busy = false;
   bool _creatingOrder = false;
   int _elapsedSeconds = 0;
   Timer? _timer;
 
+  static const _fallbackZones = [
+    ('NOODLE_BAY_1', 'NOODLE_BAY_1 · Kệ mì'),
+    ('DAIRY_BAY_1', 'DAIRY_BAY_1 · Kệ sữa'),
+    ('BEVERAGE_BAY_1', 'BEVERAGE_BAY_1 · Kệ nước ngọt'),
+  ];
+
   bool get _isAdmin => ref.read(authControllerProvider).role == 'ADMIN';
 
   @override
   void initState() {
     super.initState();
-    if (_isAdmin) unawaited(_loadStores());
+    unawaited(_bootstrap());
   }
 
   @override
@@ -49,6 +63,13 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
       controller.dispose();
     }
     super.dispose();
+  }
+
+  Future<void> _bootstrap() async {
+    if (_isAdmin) {
+      await _loadStores();
+    }
+    await _loadPlanograms();
   }
 
   Future<void> _loadStores() async {
@@ -69,8 +90,99 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
     }
   }
 
+  Future<void> _loadPlanograms() async {
+    if (_isAdmin && _storeId == null) return;
+    try {
+      final response = await ref
+          .read(apiClientProvider)
+          .dio
+          .get<List<dynamic>>(
+            '/api/planograms',
+            queryParameters: _isAdmin ? {'store_id': _storeId} : null,
+          );
+      if (!mounted) return;
+      setState(() {
+        _planograms = asJsonList(response.data);
+      });
+      await _loadReferenceImage(
+        _selectedZone != 'AUTO'
+            ? _selectedZone
+            : textOf(_analysis ?? {}, 'zone_code'),
+      );
+    } on DioException {
+      // Giữ danh sách khu kệ mặc định nếu API planograms chưa sẵn sàng.
+    }
+  }
+
+  Future<void> _loadReferenceImage(String zoneCode) async {
+    final normalized = zoneCode.trim().toUpperCase();
+    if (normalized.isEmpty || normalized == 'AUTO') {
+      if (mounted) setState(() => _referenceImageBytes = null);
+      return;
+    }
+    final matches = _planograms
+        .where((p) => textOf(p, 'zone_code').toUpperCase() == normalized)
+        .toList();
+    if (matches.isEmpty || matches.first['has_image'] != true) {
+      if (mounted) setState(() => _referenceImageBytes = null);
+      return;
+    }
+    final planId = textOf(matches.first, 'id');
+    try {
+      final response = await ref
+          .read(apiClientProvider)
+          .dio
+          .get<List<int>>(
+            '/api/planograms/$planId/image',
+            options: Options(responseType: ResponseType.bytes),
+          );
+      if (!mounted) return;
+      setState(() {
+        _referenceImageBytes = response.data == null
+            ? null
+            : Uint8List.fromList(response.data!);
+      });
+    } on DioException {
+      if (mounted) setState(() => _referenceImageBytes = null);
+    }
+  }
+
   void _notice(String message) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _resetQuantityControllers() {
+    for (final controller in _quantities.values) {
+      controller.dispose();
+    }
+    _quantities.clear();
+  }
+
+  Uint8List? _decodeAnnotatedImage(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final cleaned = raw.contains(',') ? raw.split(',').last : raw;
+      return base64Decode(cleaned);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _rowKey(Json row, int index) {
+    final pid = textOf(row, 'product_id');
+    if (pid.isNotEmpty) return pid;
+    return 'unmatched_${textOf(row, 'class_name')}_$index';
+  }
+
+  List<Json> _displayRows(Json analysis) {
+    final comparison = asJsonList(analysis['comparison']);
+    final fallbackSuggestions = asJsonList(analysis['order_suggestions'])
+        .where((row) => textOf(row, 'source') == 'LOW_STOCK_DB')
+        .toList();
+    if (comparison.isNotEmpty && fallbackSuggestions.isEmpty) {
+      return comparison;
+    }
+    return [...comparison, ...fallbackSuggestions];
   }
 
   Future<void> _pickImage() async {
@@ -86,94 +198,83 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
         _notice('Ảnh vượt quá dung lượng tối đa 10 MB.');
         return;
       }
+      final lower = file.name.toLowerCase();
       final mime = file.mimeType ??
-          (file.name.toLowerCase().endsWith('.png')
+          (lower.endsWith('.png')
               ? 'image/png'
-              : file.name.toLowerCase().endsWith('.webp')
+              : lower.endsWith('.webp')
                   ? 'image/webp'
                   : 'image/jpeg');
-      if (!const ['image/jpeg', 'image/png', 'image/webp'].contains(mime)) {
-        _notice('Ảnh phải có định dạng JPEG, PNG hoặc WebP.');
-        return;
-      }
       if (!mounted) return;
+      _resetQuantityControllers();
       setState(() {
         _image = file;
         _imageBytes = bytes;
+        _mimeType = mime;
         _analysis = null;
-        _selected.clear();
-        _clearQuantities();
+        _selected = {};
       });
-    } on PlatformException catch (error) {
-      if (mounted) _notice(error.message ?? 'Không thể mở thư viện ảnh.');
+    } catch (error) {
+      if (mounted) _notice('Không thể chọn ảnh: $error');
     }
-  }
-
-  void _clearQuantities() {
-    for (final controller in _quantities.values) {
-      controller.dispose();
-    }
-    _quantities.clear();
   }
 
   Future<void> _analyze() async {
-    final image = _image;
-    final bytes = _imageBytes;
-    if (image == null || bytes == null) {
-      _notice('Vui lòng chọn ảnh kệ hàng trước khi phân tích.');
+    if (_imageBytes == null) {
+      _notice('Hãy chọn ảnh kệ trước khi phân tích.');
       return;
     }
     if (_isAdmin && _storeId == null) {
-      _notice('Chọn cửa hàng để phân tích.');
+      _notice('Hãy chọn cửa hàng để kiểm thử.');
       return;
     }
+
+    _timer?.cancel();
     setState(() {
       _busy = true;
       _elapsedSeconds = 0;
     });
-    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() => _elapsedSeconds++);
     });
+
     try {
-      final mime = image.mimeType ??
-          (image.name.toLowerCase().endsWith('.png')
-              ? 'image/png'
-              : image.name.toLowerCase().endsWith('.webp')
-                  ? 'image/webp'
-                  : 'image/jpeg');
-      final form = FormData.fromMap({
-        'image': MultipartFile.fromBytes(
-          bytes,
-          filename: image.name,
-          contentType: DioMediaType.parse(mime),
-        ),
-        'conf': _confidence.toStringAsFixed(2),
-        if (_isAdmin) 'store_id': _storeId,
-      });
+      final payload = <String, dynamic>{
+        'image_base64': base64Encode(_imageBytes!),
+        'mime_type': _mimeType,
+        'filename': _image?.name ?? 'shelf_report.jpg',
+        'confidence': double.parse(_confidence.toStringAsFixed(2)),
+        if (_selectedZone != 'AUTO') 'zone_code': _selectedZone,
+        if (_isAdmin && _storeId != null) 'store_id': _storeId,
+      };
       final response = await ref.read(apiClientProvider).dio.post<Json>(
-        '/api/ms/shelf-audit/analyze',
-        data: form,
-        options: Options(
-          sendTimeout: const Duration(seconds: 90),
-          receiveTimeout: const Duration(seconds: 100),
-        ),
-      );
-      final result = asJson(response.data);
-      final suggestions = asJsonList(result['order_suggestions']);
-      _clearQuantities();
-      for (final suggestion in suggestions) {
-        final plu = textOf(suggestion, 'plu');
-        _quantities[plu] = TextEditingController(
-          text: numberOf(suggestion, 'suggested_uom').ceil().toString(),
-        );
+            '/api/ms/ai-shelf-audit/analyze',
+            data: payload,
+            options: Options(receiveTimeout: const Duration(seconds: 95)),
+          );
+      if (!mounted) return;
+      final data = asJson(response.data);
+      final rows = _displayRows(data);
+
+      _resetQuantityControllers();
+      final preselected = <String>{};
+      for (var i = 0; i < rows.length; i++) {
+        final row = rows[i];
+        final pid = textOf(row, 'product_id');
+        final qty = numberOf(row, 'suggested_uom').round();
+        if (pid.isNotEmpty) {
+          _quantities[pid] = TextEditingController(text: qty > 0 ? '$qty' : '0');
+          if (qty > 0) preselected.add(_rowKey(row, i));
+        }
       }
-      if (mounted) {
-        setState(() {
-          _analysis = result;
-          _selected = suggestions.map((row) => textOf(row, 'plu')).toSet();
-        });
-      }
+
+      setState(() {
+        _analysis = data;
+        _selected = preselected;
+      });
+
+      final matchedZone = textOf(data, 'zone_code');
+      await _loadReferenceImage(matchedZone);
     } on DioException catch (error) {
       if (mounted) _notice(apiError(error));
     } finally {
@@ -182,37 +283,40 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
     }
   }
 
-  Future<void> _createOrder(List<Json> suggestions) async {
-    final items = <Json>[];
-    for (final suggestion in suggestions) {
-      final plu = textOf(suggestion, 'plu');
-      final quantity = int.tryParse(_quantities[plu]?.text.trim() ?? '') ?? 0;
-      final productId = textOf(suggestion, 'product_id');
-      if (_selected.contains(plu) && quantity > 0 && productId.isNotEmpty) {
-        items.add({'product_id': productId, 'ordered_uom_qty': quantity});
+  Future<void> _createOrder() async {
+    if (_isAdmin || _analysis == null) return;
+    final rows = _displayRows(_analysis!);
+    final items = <Map<String, dynamic>>[];
+
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      final key = _rowKey(row, i);
+      final pid = textOf(row, 'product_id');
+      if (!_selected.contains(key) || pid.isEmpty) continue;
+      final qty = int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0;
+      if (qty > 0) {
+        items.add({'product_id': pid, 'ordered_uom_qty': qty});
       }
     }
+
     if (items.isEmpty) {
-      _notice('Chọn ít nhất một sản phẩm và nhập số thùng lớn hơn 0.');
+      _notice('Chọn ít nhất 1 sản phẩm khớp SKU có số lượng đề xuất > 0.');
       return;
     }
+
     setState(() => _creatingOrder = true);
     try {
-      await ref.read(apiClientProvider).dio.post<Json>(
-        '/api/ms/warehouse-orders',
-        data: {
-          'note': 'Đơn nhập hàng tạo từ gợi ý AI quét kệ.',
-          'items': items,
-        },
-      );
-      if (mounted) {
-        _notice('Đã tạo đơn nhập hàng PENDING để Admin duyệt.');
-        setState(() {
-          _analysis = null;
-          _selected.clear();
-          _clearQuantities();
-        });
-      }
+      final zone = textOf(_analysis!, 'zone_code', 'AUTO');
+      final response = await ref.read(apiClientProvider).dio.post<Json>(
+            '/api/ms/warehouse-orders',
+            data: {
+              'note': 'Tạo từ đối chiếu ảnh kệ YOLO v3 ($zone)',
+              'items': items,
+            },
+          );
+      if (!mounted) return;
+      final created = asJson(response.data);
+      _notice('Đã tạo đơn nhập hàng ${textOf(created, 'po_code')}.');
     } on DioException catch (error) {
       if (mounted) _notice(apiError(error));
     } finally {
@@ -220,392 +324,496 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
     }
   }
 
-  Widget _metric(String label, String value, IconData icon) => SizedBox(
-        width: 180,
-        child: MetricCard(
-          label: label,
-          value: value,
-          icon: icon,
-          tint: const Color(0xffe7edf4),
-        ),
-      );
-
-  Widget _imagePreview(String title, Uint8List? bytes) {
-    if (bytes == null || bytes.isEmpty) return const SizedBox.shrink();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-        const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: Image.memory(
-            bytes,
-            height: 260,
-            width: double.infinity,
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => const SizedBox(
-              height: 120,
-              child: Center(child: Text('Không thể hiển thị ảnh.')),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Uint8List? _annotatedBytes(Json? result) {
-    final encoded = textOf(result ?? {}, 'annotated_image_base64');
-    if (encoded.isEmpty) return null;
-    final base64Data = encoded.contains(',') ? encoded.split(',').last : encoded;
-    try {
-      return base64Decode(base64Data);
-    } on FormatException {
-      return null;
+  List<DropdownMenuItem<String>> _zoneItems() {
+    final seen = <String>{'AUTO'};
+    final items = <DropdownMenuItem<String>>[
+      const DropdownMenuItem(value: 'AUTO', child: Text('Tự nhận diện khu kệ')),
+    ];
+    for (final plan in _planograms) {
+      final code = textOf(plan, 'zone_code').toUpperCase();
+      if (code.isNotEmpty && seen.add(code)) {
+        final name = textOf(plan, 'zone_name', code);
+        items.add(DropdownMenuItem(value: code, child: Text('$code · $name')));
+      }
     }
+    for (final pair in _fallbackZones) {
+      if (seen.add(pair.$1)) {
+        items.add(DropdownMenuItem(value: pair.$1, child: Text(pair.$2)));
+      }
+    }
+    return items;
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final result = _analysis;
-    final suggestions = result == null
-        ? <Json>[]
-        : asJsonList(result['order_suggestions']);
-    final emptyCarton = asJson(result?['empty_carton']);
-    final estimatedMissing =
-        numberOf(emptyCarton, 'estimated_missing_units');
-    final detectedQty = suggestions
-        .where((suggestion) => textOf(suggestion, 'source') == 'AI_DETECTED')
-        .fold<double>(
-      0,
-      (total, suggestion) =>
-          total + numberOf(suggestion, 'detected_qty'),
-    );
-    final emptyPercent = detectedQty + estimatedMissing <= 0
-        ? null
-        : estimatedMissing / (detectedQty + estimatedMissing) * 100;
-    final lowConfidence = result?['low_confidence_warning'] == true;
-    final annotated = _annotatedBytes(result);
-
+  Widget _imagePanel(String title, Uint8List? bytes, String emptyText) {
     return Container(
-      color: const Color(0xfff4f6f9),
-      child: ListView(
-        padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.black12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          PageHeading(
-            title: 'Quét kệ AI & Gợi ý nhập',
-            subtitle: _isAdmin
-                ? 'Chế độ xem trước quản trị · Đơn nhập hàng chỉ tạo bởi MS.'
-                : 'Phân tích ảnh kệ và lập đề xuất bổ sung từ Kho tổng.',
+          Text(
+            title,
+            style: const TextStyle(fontWeight: FontWeight.w600),
           ),
-          sectionCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (_isAdmin) ...[
-                  DropdownButtonFormField<String>(
-                    initialValue: _storeId,
-                    decoration: const InputDecoration(labelText: 'Cửa hàng'),
-                    items: [
-                      for (final store in _stores)
-                        DropdownMenuItem(
-                          value: textOf(store, 'id'),
-                          child: Text(
-                            '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
-                          ),
-                        ),
-                    ],
-                    onChanged: (value) => setState(() => _storeId = value),
-                  ),
-                  const SizedBox(height: 12),
-                ],
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _pickImage,
-                      icon: const Icon(Icons.add_photo_alternate_outlined),
-                      label: Text(_image?.name ?? 'Chọn ảnh kệ (tối đa 10 MB)'),
-                    ),
-                    SizedBox(
-                      width: 320,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Ngưỡng confidence: ${_confidence.toStringAsFixed(2)}',
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          Slider(
-                            value: _confidence,
-                            min: 0.05,
-                            max: 0.95,
-                            divisions: 18,
-                            onChanged: _busy
-                                ? null
-                                : (value) =>
-                                    setState(() => _confidence = value),
-                          ),
-                        ],
-                      ),
-                    ),
-                    FilledButton.icon(
-                      onPressed: _busy ? null : _analyze,
-                      icon: _busy
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.auto_awesome),
-                      label: Text(_busy ? 'Đang phân tích…' : 'Phân tích ảnh'),
-                    ),
-                  ],
+          const SizedBox(height: 8),
+          if (bytes == null)
+            Container(
+              height: 240,
+              alignment: Alignment.center,
+              color: Colors.black.withValues(alpha: 0.04),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  emptyText,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.black54),
                 ),
-                if (_imageBytes != null || annotated != null) ...[
-                  const SizedBox(height: 16),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final original = _imagePreview('Ảnh gốc', _imageBytes);
-                      final marked =
-                          _imagePreview('Kết quả AI', annotated);
-                      if (constraints.maxWidth < 700) {
-                        return Column(
-                          children: [
-                            if (_imageBytes != null)
-                              _imagePreview('Ảnh gốc', _imageBytes),
-                            if (annotated != null)
-                              _imagePreview('Kết quả AI', annotated),
-                          ],
-                        );
-                      }
-                      return Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (_imageBytes != null) Expanded(child: original),
-                          if (_imageBytes != null && annotated != null)
-                            const SizedBox(width: 16),
-                          if (annotated != null) Expanded(child: marked),
-                        ],
-                      );
-                    },
-                  ),
-                ],
-                if (_busy) ...[
-                  const SizedBox(height: 12),
-                  const LinearProgressIndicator(),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Đang gửi ảnh đến dịch vụ AI… ${_elapsedSeconds}s · '
-                    'Thông thường mất khoảng 20–40 giây.',
-                    style: const TextStyle(color: Color(0xff526579)),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (result != null) ...[
-            const SizedBox(height: 16),
-            Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: [
-                _metric(
-                  'Phát hiện',
-                  numberOf(result, 'total_detections').toInt().toString(),
-                  Icons.center_focus_strong_outlined,
-                ),
-                _metric(
-                  'Thùng rỗng',
-                  numberOf(emptyCarton, 'count').toInt().toString(),
-                  Icons.inventory_2_outlined,
-                ),
-                _metric(
-                  'Tỷ lệ trống ước tính',
-                  emptyPercent == null
-                      ? '—'
-                      : '${emptyPercent.toStringAsFixed(1)}%',
-                  Icons.percent_outlined,
-                ),
-                _metric(
-                  'Thiếu ước tính',
-                  estimatedMissing.toStringAsFixed(
-                    estimatedMissing % 1 == 0 ? 0 : 1,
-                  ),
-                  Icons.remove_shopping_cart_outlined,
-                ),
-              ],
-            ),
-            if (lowConfidence) ...[
-              const SizedBox(height: 12),
-              const _WarningBanner(
-                message:
-                    'Ảnh có ít phát hiện hoặc confidence thấp. Hãy kiểm tra lại ảnh và xem thêm các mặt hàng tồn dưới mức tối thiểu.',
               ),
-            ],
-            const SizedBox(height: 16),
-            sectionCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text(
-                    'Gợi ý nhập hàng',
-                    style: TextStyle(
-                      color: Color(0xff0f2942),
-                      fontSize: 18,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  if (suggestions.isEmpty)
-                    const Text('Không có sản phẩm phù hợp để đề xuất.')
-                  else
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: DataTable(
-                        columns: const [
-                          DataColumn(label: Text('Chọn')),
-                          DataColumn(label: Text('Sản phẩm')),
-                          DataColumn(label: Text('Nguồn')),
-                          DataColumn(label: Text('Đã phát hiện')),
-                          DataColumn(label: Text('Đang về')),
-                          DataColumn(label: Text('SP/thùng')),
-                          DataColumn(label: Text('Thùng nhập')),
-                        ],
-                        rows: [
-                          for (final suggestion in suggestions)
-                            DataRow(
-                              cells: [
-                                DataCell(
-                                  Checkbox(
-                                    value: _selected
-                                        .contains(textOf(suggestion, 'plu')),
-                                    onChanged: _isAdmin
-                                        ? null
-                                        : (checked) => setState(() {
-                                              final plu = textOf(
-                                                suggestion,
-                                                'plu',
-                                              );
-                                              if (checked == true) {
-                                                _selected.add(plu);
-                                              } else {
-                                                _selected.remove(plu);
-                                              }
-                                            }),
-                                  ),
-                                ),
-                                DataCell(
-                                  SizedBox(
-                                    width: 210,
-                                    child: Text(
-                                      '${textOf(suggestion, 'plu')} · '
-                                      '${textOf(suggestion, 'product_name')}',
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                ),
-                                DataCell(
-                                  Text(
-                                    textOf(suggestion, 'source') ==
-                                            'LOW_STOCK_DB'
-                                        ? 'Tồn kho thấp'
-                                        : 'AI Phát hiện',
-                                  ),
-                                ),
-                                DataCell(
-                                  Text(numberOf(suggestion, 'detected_qty')
-                                      .toStringAsFixed(0)),
-                                ),
-                                DataCell(
-                                  Text(numberOf(
-                                    suggestion,
-                                    'in_transit_qty',
-                                  ).toStringAsFixed(0)),
-                                ),
-                                DataCell(
-                                  Text(numberOf(suggestion, 'qty_per_uom')
-                                      .toStringAsFixed(0)),
-                                ),
-                                DataCell(
-                                  SizedBox(
-                                    width: 90,
-                                    child: TextField(
-                                      controller: _quantities[
-                                          textOf(suggestion, 'plu')],
-                                      enabled: !_isAdmin,
-                                      keyboardType: TextInputType.number,
-                                      decoration: const InputDecoration(
-                                        isDense: true,
-                                        contentPadding: EdgeInsets.all(8),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                        ],
-                      ),
-                    ),
-                  const SizedBox(height: 12),
-                  if (!_isAdmin)
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FilledButton.icon(
-                        onPressed: _creatingOrder || suggestions.isEmpty
-                            ? null
-                            : () => _createOrder(suggestions),
-                        icon: _creatingOrder
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : const Icon(Icons.add_shopping_cart_outlined),
-                        label: Text(
-                          _creatingOrder
-                              ? 'Đang tạo đơn…'
-                              : 'Tạo đơn nhập hàng từ gợi ý AI',
-                        ),
-                      ),
-                    ),
-                ],
+            )
+          else
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 380),
+                child: Image.memory(bytes, fit: BoxFit.contain, width: double.infinity),
               ),
             ),
-          ],
         ],
       ),
     );
   }
-}
 
-class _WarningBanner extends StatelessWidget {
-  const _WarningBanner({required this.message});
-
-  final String message;
+  Widget _statusChip(String status) {
+    final (label, color) = switch (status) {
+      'MISSING' => ('Thiếu', const Color(0xffb42318)),
+      'ENOUGH' => ('Đủ', const Color(0xff027a48)),
+      'EXCESS' => ('Dư', const Color(0xff175cd3)),
+      _ => ('Chưa có mẫu', const Color(0xff667085)),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(color: color, fontWeight: FontWeight.w600, fontSize: 12),
+      ),
+    );
+  }
 
   @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: const Color(0xfffff4d6),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xfff2d48a)),
+  Widget build(BuildContext context) {
+    final analysis = _analysis;
+    final annotatedBytes = analysis == null
+        ? null
+        : _decodeAnnotatedImage(analysis['annotated_image_base64'] as String?);
+    final rows = analysis == null ? <Json>[] : _displayRows(analysis);
+    final fillRaw = analysis?['shelf_fill_percent'];
+    final fillPercent = fillRaw == null ? null : numberOf(analysis!, 'shelf_fill_percent').clamp(0, 100);
+    final emptyCarton = analysis == null ? <String, dynamic>{} : asJson(analysis['empty_carton']);
+    final emptyCount = numberOf(emptyCarton, 'count').round();
+    final matchedZone = analysis == null ? '' : textOf(analysis, 'zone_code');
+    final modelName = analysis == null ? 'best.pt' : textOf(analysis, 'model_name', 'best.pt');
+    final lowWarning = analysis?['low_confidence_warning'] == true;
+
+    final selectedValidCount = rows.asMap().entries.where((entry) {
+      final pid = textOf(entry.value, 'product_id');
+      if (pid.isEmpty || !_selected.contains(_rowKey(entry.value, entry.key))) return false;
+      final qty = int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0;
+      return qty > 0;
+    }).length;
+
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const PageHeading(
+          title: 'Quét kệ AI & Đối chiếu ảnh chuẩn',
+          subtitle: 'So sánh ảnh báo cáo hiện tại với dữ liệu đã huấn luyện YOLO v3 để gợi ý bổ sung thùng thiếu.',
         ),
-        child: Row(
-          children: [
-            const Icon(Icons.warning_amber_rounded, color: Color(0xff8a5600)),
-            const SizedBox(width: 10),
-            Expanded(child: Text(message)),
+        sectionCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (_isAdmin)
+                    SizedBox(
+                      width: 240,
+                      child: DropdownButtonFormField<String>(
+                        value: _storeId,
+                        decoration: const InputDecoration(
+                          labelText: 'Cửa hàng (ADMIN)',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                        items: [
+                          for (final store in _stores)
+                            DropdownMenuItem(
+                              value: textOf(store, 'id'),
+                              child: Text(textOf(store, 'name')),
+                            ),
+                        ],
+                        onChanged: _busy
+                            ? null
+                            : (value) async {
+                                setState(() => _storeId = value);
+                                await _loadPlanograms();
+                              },
+                      ),
+                    ),
+                  SizedBox(
+                    width: 260,
+                    child: DropdownButtonFormField<String>(
+                      value: _zoneItems().any((item) => item.value == _selectedZone)
+                          ? _selectedZone
+                          : 'AUTO',
+                      decoration: const InputDecoration(
+                        labelText: 'Khu kệ đối chiếu',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      items: _zoneItems(),
+                      onChanged: _busy
+                          ? null
+                          : (value) async {
+                              if (value == null) return;
+                              setState(() => _selectedZone = value);
+                              await _loadReferenceImage(value);
+                            },
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _pickImage,
+                    icon: const Icon(Icons.add_photo_alternate_outlined),
+                    label: Text(_image == null ? 'Chọn ảnh kệ (tối đa 10 MB)' : 'Đổi ảnh kệ'),
+                  ),
+                  SizedBox(
+                    width: 240,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Ngưỡng confidence: ${_confidence.toStringAsFixed(2)}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        Slider(
+                          value: _confidence,
+                          min: 0.10,
+                          max: 0.80,
+                          divisions: 14,
+                          onChanged: _busy ? null : (val) => setState(() => _confidence = val),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _busy || _imageBytes == null ? null : _analyze,
+                    icon: _busy
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.auto_awesome),
+                    label: Text(_busy ? 'Đang quét (${_elapsedSeconds}s)...' : 'Phân tích & đối chiếu'),
+                  ),
+                ],
+              ),
+              if (_image != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Ảnh đã chọn: ${_image!.name} (${(_imageBytes!.length / 1024).toStringAsFixed(0)} KB)',
+                  style: const TextStyle(color: Colors.black54, fontSize: 13),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (_imageBytes != null || annotatedBytes != null)
+          sectionCard(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final sideBySide = constraints.maxWidth >= 760;
+                final refPanel = _imagePanel(
+                  matchedZone.isNotEmpty
+                      ? 'Ảnh mẫu kệ đầy ($matchedZone)'
+                      : 'Ảnh mẫu kệ đầy (Planogram)',
+                  _referenceImageBytes,
+                  'Chưa có ảnh mẫu Planogram cho khu kệ này.\nHệ thống vẫn đối chiếu theo số thùng chuẩn từ dữ liệu training.',
+                );
+                final currentPanel = _imagePanel(
+                  annotatedBytes != null
+                      ? 'Kết quả quét YOLO v3 ($modelName)'
+                      : 'Ảnh báo cáo đã chọn',
+                  annotatedBytes ?? _imageBytes,
+                  'Chưa có ảnh báo cáo.',
+                );
+                if (sideBySide) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: refPanel),
+                      const SizedBox(width: 16),
+                      Expanded(child: currentPanel),
+                    ],
+                  );
+                }
+                return Column(
+                  children: [
+                    refPanel,
+                    const SizedBox(height: 12),
+                    currentPanel,
+                  ],
+                );
+              },
+            ),
+          ),
+        if (analysis != null) ...[
+          const SizedBox(height: 16),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final cols = constraints.maxWidth >= 900 ? 4 : (constraints.maxWidth >= 520 ? 2 : 1);
+              final cards = [
+                MetricCard(
+                  label: 'Model / Khu kệ',
+                  value: matchedZone.isEmpty ? modelName : matchedZone,
+                  icon: Icons.layers_outlined,
+                  detail: '$modelName · chế độ ${textOf(analysis, 'zone_match_mode', 'none')}',
+                ),
+                MetricCard(
+                  label: '% lấp đầy kệ',
+                  value: fillPercent == null ? '—' : '${fillPercent.round()}%',
+                  icon: Icons.pie_chart_outline,
+                  detail: fillPercent == null
+                      ? 'Chưa có profile chuẩn trên Colab'
+                      : 'Tính tất định (bỏ qua thùng rỗng)',
+                ),
+                MetricCard(
+                  label: 'Tổng phát hiện / Thiếu',
+                  value: '${numberOf(analysis, 'total_detections').round()} / ${numberOf(analysis, 'total_missing_count').round()}',
+                  icon: Icons.inventory_2_outlined,
+                  detail: 'Đếm thùng thực tế so với ảnh chuẩn',
+                ),
+                MetricCard(
+                  label: 'Thùng rỗng (empty_carton)',
+                  value: '$emptyCount',
+                  icon: Icons.warning_amber_rounded,
+                  detail: 'Chỉ cảnh báo — không cộng vào đơn nhập',
+                ),
+              ];
+              return Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  for (final card in cards)
+                    SizedBox(
+                      width: (constraints.maxWidth - (cols - 1) * 12) / cols,
+                      child: card,
+                    ),
+                ],
+              );
+            },
+          ),
+          if (fillPercent != null) ...[
+            const SizedBox(height: 12),
+            sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Mức lấp đầy kệ ($matchedZone): ${fillPercent.round()}%',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: fillPercent / 100.0,
+                      minHeight: 10,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
+          if (lowWarning) ...[
+            const SizedBox(height: 12),
+            sectionCard(
+              child: const Row(
+                children: [
+                  Icon(Icons.info_outline, color: Color(0xffb54708)),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Chưa có dữ liệu chuẩn (zones) từ Colab hoặc không phát hiện sản phẩm rõ ràng. '
+                      'Hãy kiểm tra file /content/shelf_reference_profile.json hoặc thử giảm ngưỡng confidence.',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          sectionCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const Text(
+                      'Bảng đối chiếu số thùng & Đề xuất nhập hàng',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                    ),
+                    if (!_isAdmin)
+                      FilledButton.icon(
+                        onPressed: _creatingOrder || selectedValidCount == 0 ? null : _createOrder,
+                        icon: _creatingOrder
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                              )
+                            : const Icon(Icons.local_shipping_outlined),
+                        label: Text('Tạo đơn nhập hàng ($selectedValidCount mục)'),
+                      )
+                    else
+                      const Text(
+                        'Chế độ ADMIN: chỉ xem trước, không tạo đơn nhập.',
+                        style: TextStyle(color: Colors.black54),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (rows.isEmpty)
+                  const Text('Không có sản phẩm nào được phát hiện ở ngưỡng confidence hiện tại.')
+                else
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: DataTable(
+                      columns: const [
+                        DataColumn(label: Text('Chọn')),
+                        DataColumn(label: Text('Sản phẩm / Class YOLO')),
+                        DataColumn(label: Text('Chuẩn (Ref)'), numeric: true),
+                        DataColumn(label: Text('Hiện tại'), numeric: true),
+                        DataColumn(label: Text('Thiếu'), numeric: true),
+                        DataColumn(label: Text('Trạng thái')),
+                        DataColumn(label: Text('Đề xuất nhập')),
+                        DataColumn(label: Text('Conf')),
+                        DataColumn(label: Text('Nguồn')),
+                      ],
+                      rows: [
+                        for (var i = 0; i < rows.length; i++)
+                          _buildDataRow(rows[i], i),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  DataRow _buildDataRow(Json row, int index) {
+    final key = _rowKey(row, index);
+    final pid = textOf(row, 'product_id');
+    final matched = pid.isNotEmpty;
+    final refCount = numberOf(row, 'reference_count').round();
+    final curCount = numberOf(row, 'current_count').round();
+    final missing = numberOf(row, 'missing_count').round();
+    final status = textOf(row, 'status', 'NO_REFERENCE');
+    final avgConf = row['avg_confidence'];
+    final confText = avgConf == null ? '—' : '${(numberOf(row, 'avg_confidence') * 100).round()}%';
+
+    return DataRow(
+      cells: [
+        DataCell(
+          Checkbox(
+            value: matched && _selected.contains(key),
+            onChanged: !matched || _isAdmin
+                ? null
+                : (checked) {
+                    setState(() {
+                      if (checked == true) {
+                        _selected.add(key);
+                      } else {
+                        _selected.remove(key);
+                      }
+                    });
+                  },
+          ),
         ),
-      );
+        DataCell(
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 280),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  textOf(row, 'product_name', textOf(row, 'class_name')),
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                Text(
+                  matched
+                      ? 'PLU ${textOf(row, 'plu')} · ${textOf(row, 'uom', 'thùng')}'
+                      : 'chưa khớp SKU (${textOf(row, 'class_name')})',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: matched ? Colors.black54 : const Color(0xffb54708),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        DataCell(Text(refCount > 0 ? '$refCount' : '—')),
+        DataCell(Text('$curCount')),
+        DataCell(Text(
+          refCount > 0 ? '$missing' : '—',
+          style: TextStyle(
+            fontWeight: missing > 0 ? FontWeight.w700 : FontWeight.w400,
+            color: missing > 0 ? const Color(0xffb42318) : null,
+          ),
+        )),
+        DataCell(_statusChip(status)),
+        DataCell(
+          matched && _quantities.containsKey(pid)
+              ? SizedBox(
+                  width: 72,
+                  child: TextField(
+                    controller: _quantities[pid],
+                    enabled: !_isAdmin,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                )
+              : Text('${numberOf(row, 'suggested_uom').round()}'),
+        ),
+        DataCell(Text(confText)),
+        DataCell(Text(textOf(row, 'source'))),
+      ],
+    );
+  }
 }
