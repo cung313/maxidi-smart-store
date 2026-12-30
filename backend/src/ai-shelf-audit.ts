@@ -4,14 +4,22 @@ import type { Database } from "./db";
 import { HttpError } from "./errors";
 import { parse, uuidSchema } from "./validation";
 
+const referenceTargetSchema = z.object({
+  product_name: z.string().trim().max(300).optional(),
+  plu: z.string().trim().max(32).nullable().optional(),
+  target_layers: z.number().finite().nonnegative().max(10000),
+  uom: z.string().trim().max(64).optional(),
+});
+
 const analyzeSchema = z.object({
   image_base64: z.string().min(32).max(15_000_000).optional(),
   image_data_uri: z.string().min(32).max(15_000_000).optional(),
   mime_type: z.enum(["image/jpeg", "image/png", "image/webp"]).default("image/jpeg"),
   filename: z.string().trim().min(1).max(180).default("shelf_report.jpg"),
-  confidence: z.number().finite().min(0.05).max(0.95).default(0.25),
+  confidence: z.number().finite().min(0.05).max(0.95).default(0.35),
   zone_code: z.string().trim().max(64).nullable().optional(),
   store_id: uuidSchema.optional(),
+  reference_targets: z.array(referenceTargetSchema).max(200).optional(),
 }).refine(
   (value) => Boolean(value.image_base64 || value.image_data_uri),
   "Vui lòng gửi image_base64 hoặc image_data_uri.",
@@ -170,8 +178,8 @@ export function createAiShelfAuditRouter(database: Database) {
       });
     } catch (error) {
       const msg = error instanceof Error && error.name === "TimeoutError"
-        ? "Dịch vụ YOLO phản hồi quá 90 giây. Hãy kiểm tra Colab còn kết nối."
-        : "Không kết nối được tới dịch vụ YOLO (CV_SERVICE_URL). Hãy kiểm tra Colab hoặc tunnel.";
+        ? "Dịch vụ YOLO phản hồi quá 90 giây. Hãy kiểm tra máy chạy YOLO còn hoạt động."
+        : "Không kết nối được tới dịch vụ YOLO (CV_SERVICE_URL). Hãy kiểm tra start_yolo.bat / ngrok.";
       throw new HttpError(502, msg, "CV_UNREACHABLE");
     }
 
@@ -183,7 +191,7 @@ export function createAiShelfAuditRouter(database: Database) {
       throw new HttpError(
         502,
         isTunnelDown
-          ? "Tunnel Colab (CV_SERVICE_URL) đang ngắt kết nối. Hãy chạy lại cell tunnel trên Colab và cập nhật CV_SERVICE_URL trên Render."
+          ? "Tunnel ngrok / Colab (CV_SERVICE_URL) đang ngắt kết nối. Hãy kiểm tra start_yolo.bat."
           : `Dịch vụ YOLO trả lỗi HTTP ${cvResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
         "CV_ERROR",
       );
@@ -224,27 +232,7 @@ export function createAiShelfAuditRouter(database: Database) {
         });
       }
     }
-const referenceTargetSchema = z.object({
-  product_name: z.string().trim().max(300).optional(),
-  plu: z.string().trim().max(32).nullable().optional(),
-  target_layers: z.number().finite().nonnegative().max(10000),
-  uom: z.string().trim().max(64).optional(),
-});
 
-const analyzeSchema = z.object({
-  image_base64: z.string().min(32).max(15_000_000).optional(),
-  image_data_uri: z.string().min(32).max(15_000_000).optional(),
-  mime_type: z.enum(["image/jpeg", "image/png", "image/webp"]).default("image/jpeg"),
-  filename: z.string().trim().min(1).max(180).default("shelf_report.jpg"),
-  confidence: z.number().finite().min(0.05).max(0.95).default(0.35),
-  zone_code: z.string().trim().max(64).nullable().optional(),
-  store_id: uuidSchema.optional(),
-  reference_targets: z.array(referenceTargetSchema).max(200).optional(),
-}).refine(
-  (value) => Boolean(value.image_base64 || value.image_data_uri),
-  "Vui lòng gửi image_base64 hoặc image_data_uri.",
-);
-    // Gom định mức từ Quản lý ảnh mẫu kệ đầy (ưu tiên theo PLU)
     const targetByPlu = new Map<string, { target: number; name: string; uom: string }>();
     for (const t of body.reference_targets ?? []) {
       const plu = t.plu?.trim();
@@ -258,7 +246,6 @@ const analyzeSchema = z.object({
       }
     }
 
-    // Hợp nhất PLU từ kết quả YOLO + định mức của khu kệ
     const detectedPlus = rawComparison
       .map((item) => extractPlu(item.class_name ?? ""))
       .filter((value): value is string => Boolean(value));
@@ -331,7 +318,6 @@ const analyzeSchema = z.object({
       };
     });
 
-    // Thêm các SKU có trong định mức kệ nhưng YOLO không thấy (hiện tại = 0 -> thiếu đủ định mức)
     for (const [plu, planTarget] of targetByPlu.entries()) {
       if (seenTargetPlus.has(plu)) continue;
       const dbRow = productByPlu.get(plu);
@@ -386,7 +372,6 @@ const analyzeSchema = z.object({
       ? Math.round((totalCapped / totalRef) * 100)
       : (cvData.shelf_fill_percent == null ? null : Math.round(toFiniteNumber(cvData.shelf_fill_percent, 0)));
 
-    // Chỉ cảnh báo khi YOLO thực sự không nhận diện được box nào (KHÔNG trộn tồn kho thấp toàn cửa hàng vào kệ mì)
     const lowConfidenceWarning = totalDetections === 0;
     const orderSuggestions: ComparisonRow[] = comparison.filter(
       (row) => row.product_id !== null && row.suggested_uom > 0,
