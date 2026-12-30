@@ -354,7 +354,7 @@ class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
   String _reportMime = 'image/jpeg';
 
   String _selectedZone = 'AUTO';
-  double _confidence = 0.25;
+  double _confidence = 0.35;
   bool _showAnnotated = true;
   bool _loadingImages = false;
   bool _analyzing = false;
@@ -696,7 +696,26 @@ class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
       }
       return (int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0) > 0;
     }).length;
+final matchedZones = widget.zones
+          .where((z) => textOf(z, 'zone_code').toUpperCase() == _selectedZone.toUpperCase())
+          .toList();
+      final targets = matchedZones.isEmpty
+          ? <Json>[]
+          : asJsonList(matchedZones.first['target_config_json']);
 
+      final response = await ref.read(apiClientProvider).dio.post<Json>(
+            '/api/ms/ai-shelf-audit/analyze',
+            data: {
+              'image_base64': base64Encode(_reportImage!),
+              'mime_type': _reportMime,
+              'filename': _reportFilename,
+              'confidence': double.parse(_confidence.toStringAsFixed(2)),
+              if (_selectedZone != 'AUTO') 'zone_code': _selectedZone,
+              if (targets.isNotEmpty) 'reference_targets': targets,
+              if (widget.isAdmin && widget.storeId != null) 'store_id': widget.storeId,
+            },
+            options: Options(receiveTimeout: const Duration(seconds: 95)),
+          );
     return AlertDialog(
       backgroundColor: Colors.white,
       titleTextStyle: Theme.of(context)
