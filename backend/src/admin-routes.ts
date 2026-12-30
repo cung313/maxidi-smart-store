@@ -571,6 +571,108 @@ export function createAdminRouter(database: Database) {
   });
 
   router.patch("/warehouse-orders/:orderId/status", async (request, response) => {
+    const discrepancyReviewSchema = z.object({
+    action: z.enum(["APPROVE", "REJECT"]),
+    review_note: z.string().trim().max(2000).optional(),
+  });
+
+  router.get("/warehouse-order-discrepancies", async (request, response) => {
+    const status = queryString(request.query.status);
+    const result = await database.query(
+      `SELECT d.*, wh.po_code, s.store_code, s.store_name, u.username AS reported_by_username
+       FROM warehouse_order_discrepancies AS d
+       JOIN warehouse_orders AS wh ON wh.id = d.wh_order_id
+       JOIN stores AS s ON s.id = d.store_id
+       JOIN users AS u ON u.id = d.reported_by
+       WHERE ($1::TEXT IS NULL OR d.status = $1)
+       ORDER BY d.created_at DESC`,
+      [status ?? null],
+    );
+    response.json(result.rows);
+  });
+
+  router.post("/warehouse-orders/:orderId/discrepancy/review", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(discrepancyReviewSchema, request.body);
+    const reviewerId = request.principal!.userId;
+
+    const outcome = await inTransaction(database, async (client) => {
+      const discRes = await client.query<{
+        id: string;
+        store_id: string;
+        items_json: Array<{ product_id: string; plu?: string; missing_qty: number }>;
+      }>(
+        `SELECT id, store_id, items_json
+         FROM warehouse_order_discrepancies
+         WHERE wh_order_id = $1 AND status = 'PENDING'
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [orderId],
+      );
+      const disc = discRes.rows[0];
+      if (!disc) {
+        throw new HttpError(404, "Không có phiếu sai sót nào đang chờ duyệt.", "NOT_FOUND");
+      }
+
+      if (body.action === "APPROVE") {
+        // Trừ đúng số thiếu trên tồn kho cửa hàng và cập nhật actual_received trên đơn kho
+        for (const item of disc.items_json) {
+          const qty = Number(item.missing_qty);
+          if (!Number.isFinite(qty) || qty <= 0) continue;
+
+          await client.query(
+            `UPDATE store_shelf_inventory
+             SET current_qty = GREATEST(0, current_qty - $3),
+                 updated_at = NOW()
+             WHERE store_id = $1 AND product_id = $2`,
+            [disc.store_id, item.product_id, qty],
+          );
+
+          await client.query(
+            `UPDATE warehouse_order_items
+             SET actual_received_retail_qty = GREATEST(0, actual_received_retail_qty - $3)
+             WHERE wh_order_id = $1 AND product_id = $2`,
+            [orderId, item.product_id, qty],
+          );
+        }
+
+        await client.query(
+          `UPDATE warehouse_order_discrepancies
+           SET status = 'APPROVED', reviewed_by = $2, review_note = $3, reviewed_at = NOW()
+           WHERE id = $1`,
+          [disc.id, reviewerId, body.review_note ?? null],
+        );
+
+        await client.query(
+          `UPDATE warehouse_orders
+           SET status = 'RECEIVED_OK',
+               status_reason = $2
+           WHERE id = $1`,
+          [orderId, body.review_note ?? "Admin đã duyệt báo sai sót và trừ tồn kho tương ứng"],
+        );
+      } else {
+        await client.query(
+          `UPDATE warehouse_order_discrepancies
+           SET status = 'REJECTED', reviewed_by = $2, review_note = $3, reviewed_at = NOW()
+           WHERE id = $1`,
+          [disc.id, reviewerId, body.review_note ?? null],
+        );
+
+        await client.query(
+          `UPDATE warehouse_orders
+           SET status = 'RECEIVED_OK',
+               status_reason = $2
+           WHERE id = $1`,
+          [orderId, body.review_note ?? "Admin từ chối phiếu báo sai sót (giữ nguyên tồn kho)"],
+        );
+      }
+
+      return { order_id: orderId, discrepancy_id: disc.id, action: body.action };
+    });
+
+    response.json(outcome);
+  });
     const orderId = parse(uuidSchema, request.params.orderId);
     const body = parse(warehouseOrderStatusSchema, request.body);
     const order = await inTransaction(database, async (client) => {
