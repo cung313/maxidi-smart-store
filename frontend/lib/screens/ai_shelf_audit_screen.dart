@@ -21,171 +21,458 @@ class AiShelfAuditScreen extends ConsumerStatefulWidget {
 }
 
 class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
-  final _picker = ImagePicker();
-  final _quantities = <String, TextEditingController>{};
-
-  XFile? _image;
-  Uint8List? _imageBytes;
-  String _mimeType = 'image/jpeg';
-  Json? _analysis;
-  Uint8List? _referenceImageBytes;
-  Set<String> _selected = {};
-
   List<Json> _stores = [];
+  List<Json> _zones = [];
+  List<Json> _reports = [];
   String? _storeId;
-  List<Json> _planograms = [];
-  String _selectedZone = 'AUTO';
-
-  double _confidence = 0.25;
+  String? _filterZone;
+  String? _status;
+  DateTime? _date;
   bool _busy = false;
-  bool _creatingOrder = false;
-  int _elapsedSeconds = 0;
-  Timer? _timer;
 
-  static const _fallbackZones = [
-    ('NOODLE_BAY_1', 'NOODLE_BAY_1 · Kệ mì'),
-    ('DAIRY_BAY_1', 'DAIRY_BAY_1 · Kệ sữa'),
-    ('BEVERAGE_BAY_1', 'BEVERAGE_BAY_1 · Kệ nước ngọt'),
-  ];
-
-  bool get _isAdmin => ref.read(authControllerProvider).role == 'ADMIN';
+  bool get _admin => ref.read(authControllerProvider).role == 'ADMIN';
+  bool get _pos => ref.read(authControllerProvider).role == 'POS';
+  Map<String, dynamic> get _storeQuery =>
+      _admin ? {'store_id': _storeId} : <String, dynamic>{};
 
   @override
   void initState() {
     super.initState();
-    unawaited(_bootstrap());
+    unawaited(_initialize());
+  }
+
+  void _notice(String message) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Future<void> _initialize() async {
+    try {
+      if (_admin) {
+        final response = await ref
+            .read(apiClientProvider)
+            .dio
+            .get<List<dynamic>>('/api/admin/stores');
+        if (!mounted) return;
+        _stores = asJsonList(response.data)
+            .where((store) => store['is_active'] != false)
+            .toList();
+        _storeId = _stores.isEmpty ? null : textOf(_stores.first, 'id');
+      }
+      await _load();
+    } on DioException catch (error) {
+      _notice(apiError(error));
+    }
+  }
+
+  Future<void> _load() async {
+    if (!mounted) return;
+    if (_admin && _storeId == null) {
+      setState(() {});
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final dio = ref.read(apiClientProvider).dio;
+      final zones = await dio.get<List<dynamic>>(
+        '/api/planograms',
+        queryParameters: _storeQuery,
+      );
+      final reports = await dio.get<List<dynamic>>(
+        '/api/shift-reports',
+        queryParameters: {
+          ..._storeQuery,
+          if (_filterZone != null) 'zone_code': _filterZone,
+          if (_status != null) 'analysis_status': _status,
+          if (_date != null) 'shift_date': _date!.toIso8601String().substring(0, 10),
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _zones = asJsonList(zones.data);
+        _reports = asJsonList(reports.data);
+        if (!_zones.any((z) => z['zone_code'] == _filterZone)) {
+          _filterZone = null;
+        }
+      });
+    } on DioException catch (error) {
+      _notice(apiError(error));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  String _remaining(Json report) {
+    final expires = DateTime.tryParse(textOf(report, 'expires_at'))?.toLocal();
+    if (expires == null) return '';
+    final hours = expires.difference(DateTime.now()).inHours;
+    final days = ((hours + 23) / 24).floor().clamp(0, 7);
+    return 'Còn $days ngày';
+  }
+
+  String _zoneLabel(String zoneCode) {
+    final hit = _zones.where((z) => textOf(z, 'zone_code') == zoneCode).toList();
+    if (hit.isEmpty) return zoneCode;
+    return '$zoneCode · ${textOf(hit.first, 'zone_name')}';
+  }
+
+  Future<void> _openReport(Json report) async {
+    final match = _zones
+        .where((item) => item['zone_code'] == report['zone_code'])
+        .toList();
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _YoloReportDialog(
+        report: report,
+        plan: _pos || match.isEmpty ? null : match.first,
+        zones: _zones,
+        storeId: _storeId,
+        isAdmin: _admin,
+        viewOnly: _pos,
+      ),
+    );
+  }
+
+  Future<void> _openLocalTest() async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _YoloReportDialog(
+        report: null,
+        plan: null,
+        zones: _zones,
+        storeId: _storeId,
+        isAdmin: _admin,
+        viewOnly: _pos,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        const PageHeading(
+          title: 'Báo cáo kệ cuối ca (YOLO v3)',
+          subtitle: 'Nhận ảnh do tài khoản POS gửi lên (lưu 7 ngày) và phân tích đối chiếu bằng mô hình YOLO v3.',
+        ),
+        if (_admin) ...[
+          DropdownButtonFormField<String>(
+            key: ValueKey(_storeId),
+            initialValue: _storeId,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Cửa hàng',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            items: [
+              for (final store in _stores)
+                DropdownMenuItem(
+                  value: textOf(store, 'id'),
+                  child: Text(
+                    '${textOf(store, 'store_code')} · ${textOf(store, 'store_name')}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+            ],
+            onChanged: _busy
+                ? null
+                : (value) {
+                    setState(() {
+                      _storeId = value;
+                      _filterZone = null;
+                      _zones = [];
+                      _reports = [];
+                    });
+                    _load();
+                  },
+          ),
+          const SizedBox(height: 12),
+        ],
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (!_pos)
+              FilledButton.tonalIcon(
+                onPressed: _busy || (_admin && _storeId == null) ? null : _openLocalTest,
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Test ảnh lẻ từ máy'),
+              ),
+            OutlinedButton.icon(
+              onPressed: _busy
+                  ? null
+                  : () async {
+                      final picked = await showDatePicker(
+                        context: context,
+                        initialDate: _date ?? DateTime.now(),
+                        firstDate: DateTime(2020),
+                        lastDate: DateTime(2100),
+                      );
+                      if (picked != null && mounted) {
+                        setState(() => _date = picked);
+                        await _load();
+                      }
+                    },
+              icon: const Icon(Icons.calendar_today),
+              label: Text(
+                _date == null
+                    ? 'Lọc ngày'
+                    : _date!.toIso8601String().substring(0, 10),
+              ),
+            ),
+            if (_date != null)
+              TextButton(
+                onPressed: _busy
+                    ? null
+                    : () {
+                        setState(() => _date = null);
+                        _load();
+                      },
+                child: const Text('Xóa ngày'),
+              ),
+            DropdownButton<String>(
+              value: _filterZone,
+              hint: const Text('Tất cả khu kệ'),
+              items: [
+                for (final zone in _zones)
+                  DropdownMenuItem(
+                    value: textOf(zone, 'zone_code'),
+                    child: Text(textOf(zone, 'zone_name')),
+                  ),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      setState(() => _filterZone = value);
+                      _load();
+                    },
+            ),
+            if (_filterZone != null)
+              TextButton(
+                onPressed: _busy
+                    ? null
+                    : () {
+                        setState(() => _filterZone = null);
+                        _load();
+                      },
+                child: const Text('Xóa khu'),
+              ),
+            DropdownButton<String>(
+              value: _status,
+              hint: const Text('Tất cả trạng thái'),
+              items: const [
+                DropdownMenuItem(value: 'PENDING', child: Text('Chờ phân tích')),
+                DropdownMenuItem(value: 'ANALYZED', child: Text('Đã phân tích')),
+                DropdownMenuItem(value: 'FAILED', child: Text('Lỗi')),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      setState(() => _status = value);
+                      _load();
+                    },
+            ),
+            if (_status != null)
+              TextButton(
+                onPressed: _busy
+                    ? null
+                    : () {
+                        setState(() => _status = null);
+                        _load();
+                      },
+                child: const Text('Xóa trạng thái'),
+              ),
+            IconButton(
+              tooltip: 'Làm mới danh sách',
+              onPressed: _busy ? null : _load,
+              icon: const Icon(Icons.refresh),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (_busy) const LinearProgressIndicator(),
+        Text(
+          _pos ? 'Báo cáo đã gửi (lưu 7 ngày)' : 'Báo cáo cuối ca từ POS (lưu 7 ngày)',
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
+        const SizedBox(height: 8),
+        if (!_busy && _reports.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('Chưa có báo cáo cuối ca nào. Tài khoản POS gửi ảnh ở tab "Báo cáo cuối ca (Gemini Vision)".'),
+          ),
+        for (final report in _reports)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.center_focus_strong_outlined),
+              title: Text(_zoneLabel(textOf(report, 'zone_code'))),
+              subtitle: Text(
+                '${textOf(report, 'shift_date').split('T').first} · ${textOf(report, 'analysis_status')}',
+              ),
+              trailing: Text(_remaining(report)),
+              onTap: () => _openReport(report),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _YoloReportDialog extends ConsumerStatefulWidget {
+  const _YoloReportDialog({
+    required this.report,
+    required this.plan,
+    required this.zones,
+    required this.storeId,
+    required this.isAdmin,
+    required this.viewOnly,
+  });
+
+  final Json? report; // null = test ảnh lẻ từ máy
+  final Json? plan;
+  final List<Json> zones;
+  final String? storeId;
+  final bool isAdmin;
+  final bool viewOnly;
+
+  @override
+  ConsumerState<_YoloReportDialog> createState() => _YoloReportDialogState();
+}
+
+class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
+  final _picker = ImagePicker();
+  final Map<String, TextEditingController> _quantities = {};
+
+  Uint8List? _referenceImage;
+  Uint8List? _reportImage;
+  Uint8List? _annotatedImage;
+  String _reportFilename = 'shelf_report.jpg';
+  String _reportMime = 'image/jpeg';
+
+  String _selectedZone = 'AUTO';
+  double _confidence = 0.25;
+  bool _showAnnotated = true;
+  bool _loadingImages = false;
+  bool _analyzing = false;
+  bool _creatingOrder = false;
+  bool _ordered = false;
+  int _elapsedSeconds = 0;
+  Timer? _timer;
+
+  Json _result = {};
+  Set<String> _selected = {};
+
+  bool get _isLocalMode => widget.report == null;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_isLocalMode) {
+      _selectedZone = textOf(widget.report!, 'zone_code', 'AUTO').toUpperCase();
+      _ordered = widget.report!['suggested_order_id'] != null;
+      unawaited(_loadServerImages());
+    } else if (widget.zones.isNotEmpty) {
+      _selectedZone = textOf(widget.zones.first, 'zone_code', 'AUTO').toUpperCase();
+      unawaited(_loadReferenceForZone(_selectedZone));
+    }
   }
 
   @override
   void dispose() {
     _timer?.cancel();
-    for (final controller in _quantities.values) {
-      controller.dispose();
+    for (final c in _quantities.values) {
+      c.dispose();
     }
     super.dispose();
   }
 
-  Future<void> _bootstrap() async {
-    if (_isAdmin) {
-      await _loadStores();
-    }
-    await _loadPlanograms();
-  }
-
-  Future<void> _loadStores() async {
-    try {
-      final response = await ref
-          .read(apiClientProvider)
-          .dio
-          .get<List<dynamic>>('/api/admin/stores');
-      if (!mounted) return;
-      setState(() {
-        _stores = asJsonList(response.data)
-            .where((store) => store['is_active'] != false)
-            .toList();
-        _storeId = _stores.isEmpty ? null : textOf(_stores.first, 'id');
-      });
-    } on DioException catch (error) {
-      if (mounted) _notice(apiError(error));
-    }
-  }
-
-  Future<void> _loadPlanograms() async {
-    if (_isAdmin && _storeId == null) return;
-    try {
-      final response = await ref
-          .read(apiClientProvider)
-          .dio
-          .get<List<dynamic>>(
-            '/api/planograms',
-            queryParameters: _isAdmin ? {'store_id': _storeId} : null,
-          );
-      if (!mounted) return;
-      setState(() {
-        _planograms = asJsonList(response.data);
-      });
-      await _loadReferenceImage(
-        _selectedZone != 'AUTO'
-            ? _selectedZone
-            : textOf(_analysis ?? {}, 'zone_code'),
-      );
-    } on DioException {
-      // Giữ danh sách khu kệ mặc định nếu API planograms chưa sẵn sàng.
-    }
-  }
-
-  Future<void> _loadReferenceImage(String zoneCode) async {
-    final normalized = zoneCode.trim().toUpperCase();
-    if (normalized.isEmpty || normalized == 'AUTO') {
-      if (mounted) setState(() => _referenceImageBytes = null);
-      return;
-    }
-    final matches = _planograms
-        .where((p) => textOf(p, 'zone_code').toUpperCase() == normalized)
-        .toList();
-    if (matches.isEmpty || matches.first['has_image'] != true) {
-      if (mounted) setState(() => _referenceImageBytes = null);
-      return;
-    }
-    final planId = textOf(matches.first, 'id');
-    try {
-      final response = await ref
-          .read(apiClientProvider)
-          .dio
-          .get<List<int>>(
-            '/api/planograms/$planId/image',
-            options: Options(responseType: ResponseType.bytes),
-          );
-      if (!mounted) return;
-      setState(() {
-        _referenceImageBytes = response.data == null
-            ? null
-            : Uint8List.fromList(response.data!);
-      });
-    } on DioException {
-      if (mounted) setState(() => _referenceImageBytes = null);
-    }
-  }
-
   void _notice(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
   }
 
-  void _resetQuantityControllers() {
-    for (final controller in _quantities.values) {
-      controller.dispose();
+  void _resetQuantities() {
+    for (final c in _quantities.values) {
+      c.dispose();
     }
     _quantities.clear();
   }
 
-  Uint8List? _decodeAnnotatedImage(String? raw) {
-    if (raw == null || raw.trim().isEmpty) return null;
+  Future<void> _loadServerImages() async {
+    setState(() => _loadingImages = true);
+    final dio = ref.read(apiClientProvider).dio;
     try {
-      final cleaned = raw.contains(',') ? raw.split(',').last : raw;
-      return base64Decode(cleaned);
-    } catch (_) {
-      return null;
+      final reportResp = await dio.get<List<int>>(
+        '/api/shift-reports/${textOf(widget.report!, 'id')}/image',
+        options: Options(responseType: ResponseType.bytes),
+      );
+      if (!mounted) return;
+      final contentType = reportResp.headers.value('content-type') ?? 'image/jpeg';
+      setState(() {
+        _reportImage = reportResp.data == null ? null : Uint8List.fromList(reportResp.data!);
+        _reportMime = contentType.contains('png')
+            ? 'image/png'
+            : contentType.contains('webp')
+                ? 'image/webp'
+                : 'image/jpeg';
+        _reportFilename = '${textOf(widget.report!, 'zone_code', 'report')}.jpg';
+      });
+
+      final plan = widget.plan;
+      if (plan != null &&
+          plan['has_image'] == true &&
+          plan['id'] == widget.report!['planogram_id']) {
+        final refResp = await dio.get<List<int>>(
+          '/api/planograms/${textOf(plan, 'id')}/image',
+          options: Options(responseType: ResponseType.bytes),
+        );
+        if (mounted && refResp.data != null) {
+          setState(() => _referenceImage = Uint8List.fromList(refResp.data!));
+        }
+      } else {
+        await _loadReferenceForZone(_selectedZone);
+      }
+    } on DioException catch (error) {
+      _notice(apiError(error));
+    } finally {
+      if (mounted) setState(() => _loadingImages = false);
     }
   }
 
-  String _rowKey(Json row, int index) {
-    final pid = textOf(row, 'product_id');
-    if (pid.isNotEmpty) return pid;
-    return 'unmatched_${textOf(row, 'class_name')}_$index';
-  }
-
-  List<Json> _displayRows(Json analysis) {
-    final comparison = asJsonList(analysis['comparison']);
-    final fallbackSuggestions = asJsonList(analysis['order_suggestions'])
-        .where((row) => textOf(row, 'source') == 'LOW_STOCK_DB')
+  Future<void> _loadReferenceForZone(String zoneCode) async {
+    final norm = zoneCode.trim().toUpperCase();
+    if (norm.isEmpty || norm == 'AUTO') {
+      if (mounted) setState(() => _referenceImage = null);
+      return;
+    }
+    final matches = widget.zones
+        .where((z) => textOf(z, 'zone_code').toUpperCase() == norm)
         .toList();
-    if (comparison.isNotEmpty && fallbackSuggestions.isEmpty) {
-      return comparison;
+    if (matches.isEmpty || matches.first['has_image'] != true) {
+      if (mounted) setState(() => _referenceImage = null);
+      return;
     }
-    return [...comparison, ...fallbackSuggestions];
+    try {
+      final resp = await ref.read(apiClientProvider).dio.get<List<int>>(
+            '/api/planograms/${textOf(matches.first, 'id')}/image',
+            options: Options(responseType: ResponseType.bytes),
+          );
+      if (mounted) {
+        setState(() {
+          _referenceImage = resp.data == null ? null : Uint8List.fromList(resp.data!);
+        });
+      }
+    } on DioException {
+      if (mounted) setState(() => _referenceImage = null);
+    }
   }
 
-  Future<void> _pickImage() async {
+  Future<void> _pickLocalImage() async {
     try {
       final file = await _picker.pickImage(
         source: ImageSource.gallery,
@@ -206,32 +493,51 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
                   ? 'image/webp'
                   : 'image/jpeg');
       if (!mounted) return;
-      _resetQuantityControllers();
+      _resetQuantities();
       setState(() {
-        _image = file;
-        _imageBytes = bytes;
-        _mimeType = mime;
-        _analysis = null;
+        _reportImage = bytes;
+        _reportFilename = file.name;
+        _reportMime = mime;
+        _annotatedImage = null;
+        _result = {};
         _selected = {};
       });
     } catch (error) {
-      if (mounted) _notice('Không thể chọn ảnh: $error');
+      _notice('Không thể chọn ảnh: $error');
     }
   }
 
-  Future<void> _analyze() async {
-    if (_imageBytes == null) {
-      _notice('Hãy chọn ảnh kệ trước khi phân tích.');
-      return;
+  Uint8List? _decodeAnnotated(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final cleaned = raw.contains(',') ? raw.split(',').last : raw;
+      return base64Decode(cleaned);
+    } catch (_) {
+      return null;
     }
-    if (_isAdmin && _storeId == null) {
-      _notice('Hãy chọn cửa hàng để kiểm thử.');
-      return;
-    }
+  }
 
+  String _rowKey(Json row, int index) {
+    final pid = textOf(row, 'product_id');
+    return pid.isNotEmpty ? pid : 'unmatched_${textOf(row, 'class_name')}_$index';
+  }
+
+  List<Json> _displayRows(Json data) {
+    final comparison = asJsonList(data['comparison']);
+    final fallback = asJsonList(data['order_suggestions'])
+        .where((row) => textOf(row, 'source') == 'LOW_STOCK_DB')
+        .toList();
+    return [...comparison, ...fallback];
+  }
+
+  Future<void> _analyzeYolo() async {
+    if (_reportImage == null) {
+      _notice('Chưa có ảnh báo cáo để phân tích.');
+      return;
+    }
     _timer?.cancel();
     setState(() {
-      _busy = true;
+      _analyzing = true;
       _elapsedSeconds = 0;
     });
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -239,24 +545,22 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
     });
 
     try {
-      final payload = <String, dynamic>{
-        'image_base64': base64Encode(_imageBytes!),
-        'mime_type': _mimeType,
-        'filename': _image?.name ?? 'shelf_report.jpg',
-        'confidence': double.parse(_confidence.toStringAsFixed(2)),
-        if (_selectedZone != 'AUTO') 'zone_code': _selectedZone,
-        if (_isAdmin && _storeId != null) 'store_id': _storeId,
-      };
       final response = await ref.read(apiClientProvider).dio.post<Json>(
             '/api/ms/ai-shelf-audit/analyze',
-            data: payload,
+            data: {
+              'image_base64': base64Encode(_reportImage!),
+              'mime_type': _reportMime,
+              'filename': _reportFilename,
+              'confidence': double.parse(_confidence.toStringAsFixed(2)),
+              if (_selectedZone != 'AUTO') 'zone_code': _selectedZone,
+              if (widget.isAdmin && widget.storeId != null) 'store_id': widget.storeId,
+            },
             options: Options(receiveTimeout: const Duration(seconds: 95)),
           );
       if (!mounted) return;
       final data = asJson(response.data);
       final rows = _displayRows(data);
-
-      _resetQuantityControllers();
+      _resetQuantities();
       final preselected = <String>{};
       for (var i = 0; i < rows.length; i++) {
         final row = rows[i];
@@ -267,119 +571,85 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
           if (qty > 0) preselected.add(_rowKey(row, i));
         }
       }
-
       setState(() {
-        _analysis = data;
+        _result = data;
         _selected = preselected;
+        _annotatedImage = _decodeAnnotated(data['annotated_image_base64'] as String?);
+        _showAnnotated = _annotatedImage != null;
       });
-
-      final matchedZone = textOf(data, 'zone_code');
-      await _loadReferenceImage(matchedZone);
     } on DioException catch (error) {
-      if (mounted) _notice(apiError(error));
+      _notice(apiError(error));
     } finally {
       _timer?.cancel();
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _analyzing = false);
     }
   }
 
   Future<void> _createOrder() async {
-    if (_isAdmin || _analysis == null) return;
-    final rows = _displayRows(_analysis!);
+    if (widget.isAdmin || widget.viewOnly || _result.isEmpty) return;
+    final rows = _displayRows(_result);
     final items = <Map<String, dynamic>>[];
-
     for (var i = 0; i < rows.length; i++) {
       final row = rows[i];
-      final key = _rowKey(row, i);
       final pid = textOf(row, 'product_id');
-      if (!_selected.contains(key) || pid.isEmpty) continue;
+      if (pid.isEmpty || !_selected.contains(_rowKey(row, i))) continue;
       final qty = int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0;
-      if (qty > 0) {
-        items.add({'product_id': pid, 'ordered_uom_qty': qty});
-      }
+      if (qty > 0) items.add({'product_id': pid, 'ordered_uom_qty': qty});
     }
-
     if (items.isEmpty) {
       _notice('Chọn ít nhất 1 sản phẩm khớp SKU có số lượng đề xuất > 0.');
       return;
     }
-
     setState(() => _creatingOrder = true);
     try {
-      final zone = textOf(_analysis!, 'zone_code', 'AUTO');
+      final zone = textOf(_result, 'zone_code', _selectedZone);
+      final reportDate = widget.report == null
+          ? 'ảnh lẻ'
+          : textOf(widget.report!, 'shift_date').split('T').first;
       final response = await ref.read(apiClientProvider).dio.post<Json>(
             '/api/ms/warehouse-orders',
             data: {
-              'note': 'Tạo từ đối chiếu ảnh kệ YOLO v3 ($zone)',
+              'note': 'Tạo từ YOLO v3 ($zone · $reportDate)',
               'items': items,
             },
           );
       if (!mounted) return;
       final created = asJson(response.data);
+      setState(() => _ordered = true);
       _notice('Đã tạo đơn nhập hàng ${textOf(created, 'po_code')}.');
     } on DioException catch (error) {
-      if (mounted) _notice(apiError(error));
+      _notice(apiError(error));
     } finally {
       if (mounted) setState(() => _creatingOrder = false);
     }
   }
 
-  List<DropdownMenuItem<String>> _zoneItems() {
-    final seen = <String>{'AUTO'};
-    final items = <DropdownMenuItem<String>>[
-      const DropdownMenuItem(value: 'AUTO', child: Text('Tự nhận diện khu kệ')),
-    ];
-    for (final plan in _planograms) {
-      final code = textOf(plan, 'zone_code').toUpperCase();
-      if (code.isNotEmpty && seen.add(code)) {
-        final name = textOf(plan, 'zone_name', code);
-        items.add(DropdownMenuItem(value: code, child: Text('$code · $name')));
-      }
-    }
-    for (final pair in _fallbackZones) {
-      if (seen.add(pair.$1)) {
-        items.add(DropdownMenuItem(value: pair.$1, child: Text(pair.$2)));
-      }
-    }
-    return items;
-  }
-
-  Widget _imagePanel(String title, Uint8List? bytes, String emptyText) {
+  Widget _photo(String label, Uint8List? bytes, String emptyText) {
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.black12),
+        color: const Color(0xfff1f5f9),
+        border: Border.all(color: const Color(0xffcbd5e1)),
+        borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            title,
-            style: const TextStyle(fontWeight: FontWeight.w600),
+            label,
+            style: const TextStyle(color: Color(0xff0f172a), fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 8),
           if (bytes == null)
-            Container(
-              height: 240,
-              alignment: Alignment.center,
-              color: Colors.black.withValues(alpha: 0.04),
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(
-                  emptyText,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.black54),
-                ),
+            SizedBox(
+              height: 200,
+              child: Center(
+                child: Text(emptyText, textAlign: TextAlign.center),
               ),
             )
           else
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 380),
-                child: Image.memory(bytes, fit: BoxFit.contain, width: double.infinity),
-              ),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: Image.memory(bytes, fit: BoxFit.contain, width: double.infinity),
             ),
         ],
       ),
@@ -408,411 +678,307 @@ class _AiShelfAuditScreenState extends ConsumerState<AiShelfAuditScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final analysis = _analysis;
-    final annotatedBytes = analysis == null
+    final rows = _result.isEmpty ? <Json>[] : _displayRows(_result);
+    final fillRaw = _result['shelf_fill_percent'];
+    final fill = fillRaw == null
         ? null
-        : _decodeAnnotatedImage(analysis['annotated_image_base64'] as String?);
-    final rows = analysis == null ? <Json>[] : _displayRows(analysis);
-    final fillRaw = analysis?['shelf_fill_percent'];
-    final fillPercent = fillRaw == null ? null : numberOf(analysis!, 'shelf_fill_percent').clamp(0, 100);
-    final emptyCarton = analysis == null ? <String, dynamic>{} : asJson(analysis['empty_carton']);
-    final emptyCount = numberOf(emptyCarton, 'count').round();
-    final matchedZone = analysis == null ? '' : textOf(analysis, 'zone_code');
-    final modelName = analysis == null ? 'best.pt' : textOf(analysis, 'model_name', 'best.pt');
-    final lowWarning = analysis?['low_confidence_warning'] == true;
+        : numberOf(_result, 'shelf_fill_percent').clamp(0, 100).toDouble();
+    final emptyCount = numberOf(asJson(_result['empty_carton']), 'count').round();
+    final matchedZone = textOf(_result, 'zone_code', _selectedZone);
+    final modelName = textOf(_result, 'model_name', 'best.pt');
+    final displayReportPhoto =
+        (_showAnnotated && _annotatedImage != null) ? _annotatedImage : _reportImage;
 
     final selectedValidCount = rows.asMap().entries.where((entry) {
       final pid = textOf(entry.value, 'product_id');
-      if (pid.isEmpty || !_selected.contains(_rowKey(entry.value, entry.key))) return false;
-      final qty = int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0;
-      return qty > 0;
+      if (pid.isEmpty || !_selected.contains(_rowKey(entry.value, entry.key))) {
+        return false;
+      }
+      return (int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0) > 0;
     }).length;
 
-    return ListView(
-      padding: const EdgeInsets.all(24),
-      children: [
-        const PageHeading(
-          title: 'Quét kệ AI & Đối chiếu ảnh chuẩn',
-          subtitle: 'So sánh ảnh báo cáo hiện tại với dữ liệu đã huấn luyện YOLO v3 để gợi ý bổ sung thùng thiếu.',
-        ),
-        sectionCard(
+    return AlertDialog(
+      backgroundColor: Colors.white,
+      titleTextStyle: Theme.of(context)
+          .textTheme
+          .headlineSmall
+          ?.copyWith(color: const Color(0xff0f172a)),
+      contentTextStyle: Theme.of(context)
+          .textTheme
+          .bodyMedium
+          ?.copyWith(color: const Color(0xff0f172a)),
+      title: Text(
+        _isLocalMode
+            ? 'Test ảnh lẻ bằng YOLO v3'
+            : 'Báo cáo ${textOf(widget.report!, 'zone_code')} (YOLO v3)',
+      ),
+      content: SizedBox(
+        width: 1020,
+        child: SingleChildScrollView(
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (_isAdmin)
-                    SizedBox(
-                      width: 240,
-                      child: DropdownButtonFormField<String>(
-                        value: _storeId,
-                        decoration: const InputDecoration(
-                          labelText: 'Cửa hàng (ADMIN)',
-                          isDense: true,
-                          border: OutlineInputBorder(),
-                        ),
-                        items: [
-                          for (final store in _stores)
-                            DropdownMenuItem(
-                              value: textOf(store, 'id'),
-                              child: Text(textOf(store, 'name')),
-                            ),
-                        ],
-                        onChanged: _busy
-                            ? null
-                            : (value) async {
-                                setState(() => _storeId = value);
-                                await _loadPlanograms();
-                              },
+              if (_loadingImages) const LinearProgressIndicator(),
+              if (widget.viewOnly)
+                _photo('Ảnh cuối ca', _reportImage, 'Chưa có ảnh')
+              else
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: _photo(
+                        'Ảnh mẫu đầy kệ ($matchedZone)',
+                        _referenceImage,
+                        'Chưa có ảnh mẫu Planogram',
                       ),
                     ),
-                  SizedBox(
-                    width: 260,
-                    child: DropdownButtonFormField<String>(
-                      value: _zoneItems().any((item) => item.value == _selectedZone)
-                          ? _selectedZone
-                          : 'AUTO',
-                      decoration: const InputDecoration(
-                        labelText: 'Khu kệ đối chiếu',
-                        isDense: true,
-                        border: OutlineInputBorder(),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _photo(
+                        _showAnnotated && _annotatedImage != null
+                            ? 'Ảnh đã quét YOLO ($modelName)'
+                            : 'Ảnh cuối ca',
+                        displayReportPhoto,
+                        'Chưa có ảnh báo cáo',
                       ),
-                      items: _zoneItems(),
-                      onChanged: _busy
-                          ? null
-                          : (value) async {
-                              if (value == null) return;
-                              setState(() => _selectedZone = value);
-                              await _loadReferenceImage(value);
-                            },
                     ),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : _pickImage,
-                    icon: const Icon(Icons.add_photo_alternate_outlined),
-                    label: Text(_image == null ? 'Chọn ảnh kệ (tối đa 10 MB)' : 'Đổi ảnh kệ'),
-                  ),
-                  SizedBox(
-                    width: 240,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Ngưỡng confidence: ${_confidence.toStringAsFixed(2)}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        Slider(
-                          value: _confidence,
-                          min: 0.10,
-                          max: 0.80,
-                          divisions: 14,
-                          onChanged: _busy ? null : (val) => setState(() => _confidence = val),
-                        ),
-                      ],
-                    ),
-                  ),
-                  FilledButton.icon(
-                    onPressed: _busy || _imageBytes == null ? null : _analyze,
-                    icon: _busy
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                  ],
+                ),
+              const SizedBox(height: 12),
+              if (!widget.viewOnly)
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (_isLocalMode) ...[
+                      SizedBox(
+                        width: 320,
+                        child: DropdownButtonFormField<String>(
+                          key: ValueKey(_selectedZone),
+                          initialValue: widget.zones.any(
+                            (z) => textOf(z, 'zone_code').toUpperCase() == _selectedZone,
                           )
-                        : const Icon(Icons.auto_awesome),
-                    label: Text(_busy ? 'Đang quét (${_elapsedSeconds}s)...' : 'Phân tích & đối chiếu'),
-                  ),
-                ],
-              ),
-              if (_image != null) ...[
+                              ? _selectedZone
+                              : 'AUTO',
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Khu kệ đối chiếu',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          items: [
+                            const DropdownMenuItem(
+                              value: 'AUTO',
+                              child: Text('Tự nhận diện khu kệ'),
+                            ),
+                            for (final z in widget.zones)
+                              DropdownMenuItem(
+                                value: textOf(z, 'zone_code').toUpperCase(),
+                                child: Text(
+                                  '${textOf(z, 'zone_code')} · ${textOf(z, 'zone_name')}',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: _analyzing
+                              ? null
+                              : (val) async {
+                                  if (val == null) return;
+                                  setState(() => _selectedZone = val);
+                                  await _loadReferenceForZone(val);
+                                },
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _analyzing ? null : _pickLocalImage,
+                        icon: const Icon(Icons.photo_library_outlined),
+                        label: Text(_reportImage == null ? 'Chọn ảnh kệ' : 'Đổi ảnh kệ'),
+                      ),
+                    ],
+                    SizedBox(
+                      width: 220,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Confidence: ${_confidence.toStringAsFixed(2)}',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          Slider(
+                            value: _confidence,
+                            min: 0.10,
+                            max: 0.80,
+                            divisions: 14,
+                            onChanged: _analyzing
+                                ? null
+                                : (val) => setState(() => _confidence = val),
+                          ),
+                        ],
+                      ),
+                    ),
+                    FilledButton.icon(
+                      onPressed: _analyzing || _reportImage == null ? null : _analyzeYolo,
+                      icon: const Icon(Icons.auto_awesome),
+                      label: Text(
+                        _analyzing ? 'Đang quét (${_elapsedSeconds}s)...' : 'Phân tích YOLO',
+                      ),
+                    ),
+                    if (_annotatedImage != null)
+                      TextButton.icon(
+                        onPressed: () => setState(() => _showAnnotated = !_showAnnotated),
+                        icon: const Icon(Icons.compare),
+                        label: Text(_showAnnotated ? 'Xem ảnh gốc' : 'Xem ảnh đóng khung'),
+                      ),
+                  ],
+                ),
+              if (_analyzing) ...[
+                const SizedBox(height: 8),
+                const LinearProgressIndicator(),
+              ],
+              if (!widget.viewOnly && _result.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 16,
+                  runSpacing: 6,
+                  children: [
+                    Text('Model: $modelName'),
+                    Text('Phát hiện: ${numberOf(_result, 'total_detections').round()}'),
+                    Text('Thiếu: ${numberOf(_result, 'total_missing_count').round()}'),
+                    Text('Thùng rỗng (không cộng đơn): $emptyCount'),
+                  ],
+                ),
                 const SizedBox(height: 8),
                 Text(
-                  'Ảnh đã chọn: ${_image!.name} (${(_imageBytes!.length / 1024).toStringAsFixed(0)} KB)',
-                  style: const TextStyle(color: Colors.black54, fontSize: 13),
+                  fill == null
+                      ? '% lấp đầy kệ: — (chưa có shelf_reference_profile.json trên Colab)'
+                      : '% lấp đầy kệ: ${fill.toStringAsFixed(0)}%',
                 ),
+                if (fill != null) LinearProgressIndicator(value: fill / 100),
+                const SizedBox(height: 12),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: DataTable(
+                    columns: const [
+                      DataColumn(label: Text('Chọn')),
+                      DataColumn(label: Text('Sản phẩm / Class YOLO')),
+                      DataColumn(label: Text('Chuẩn'), numeric: true),
+                      DataColumn(label: Text('Hiện tại'), numeric: true),
+                      DataColumn(label: Text('Thiếu'), numeric: true),
+                      DataColumn(label: Text('Trạng thái')),
+                      DataColumn(label: Text('Đề xuất nhập')),
+                      DataColumn(label: Text('Conf')),
+                    ],
+                    rows: [
+                      for (var i = 0; i < rows.length; i++)
+                        _buildRow(rows[i], i),
+                    ],
+                  ),
+                ),
+                if (_ordered)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 8),
+                    child: Text('Đã tạo đơn nhập hàng từ báo cáo này.'),
+                  ),
               ],
             ],
           ),
         ),
-        const SizedBox(height: 16),
-        if (_imageBytes != null || annotatedBytes != null)
-          sectionCard(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final sideBySide = constraints.maxWidth >= 760;
-                final refPanel = _imagePanel(
-                  matchedZone.isNotEmpty
-                      ? 'Ảnh mẫu kệ đầy ($matchedZone)'
-                      : 'Ảnh mẫu kệ đầy (Planogram)',
-                  _referenceImageBytes,
-                  'Chưa có ảnh mẫu Planogram cho khu kệ này.\nHệ thống vẫn đối chiếu theo số thùng chuẩn từ dữ liệu training.',
-                );
-                final currentPanel = _imagePanel(
-                  annotatedBytes != null
-                      ? 'Kết quả quét YOLO v3 ($modelName)'
-                      : 'Ảnh báo cáo đã chọn',
-                  annotatedBytes ?? _imageBytes,
-                  'Chưa có ảnh báo cáo.',
-                );
-                if (sideBySide) {
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(child: refPanel),
-                      const SizedBox(width: 16),
-                      Expanded(child: currentPanel),
-                    ],
-                  );
-                }
-                return Column(
-                  children: [
-                    refPanel,
-                    const SizedBox(height: 12),
-                    currentPanel,
-                  ],
-                );
-              },
-            ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _analyzing || _creatingOrder ? null : () => Navigator.pop(context),
+          child: const Text('Đóng'),
+        ),
+        if (!widget.viewOnly && !widget.isAdmin)
+          FilledButton(
+            onPressed: _analyzing || _creatingOrder || _ordered || selectedValidCount == 0
+                ? null
+                : _createOrder,
+            child: Text('Tạo đơn nhập hàng ($selectedValidCount)'),
           ),
-        if (analysis != null) ...[
-          const SizedBox(height: 16),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final cols = constraints.maxWidth >= 900 ? 4 : (constraints.maxWidth >= 520 ? 2 : 1);
-              final cards = [
-                MetricCard(
-                  label: 'Model / Khu kệ',
-                  value: matchedZone.isEmpty ? modelName : matchedZone,
-                  icon: Icons.layers_outlined,
-                  detail: '$modelName · chế độ ${textOf(analysis, 'zone_match_mode', 'none')}',
-                ),
-                MetricCard(
-                  label: '% lấp đầy kệ',
-                  value: fillPercent == null ? '—' : '${fillPercent.round()}%',
-                  icon: Icons.pie_chart_outline,
-                  detail: fillPercent == null
-                      ? 'Chưa có profile chuẩn trên Colab'
-                      : 'Tính tất định (bỏ qua thùng rỗng)',
-                ),
-                MetricCard(
-                  label: 'Tổng phát hiện / Thiếu',
-                  value: '${numberOf(analysis, 'total_detections').round()} / ${numberOf(analysis, 'total_missing_count').round()}',
-                  icon: Icons.inventory_2_outlined,
-                  detail: 'Đếm thùng thực tế so với ảnh chuẩn',
-                ),
-                MetricCard(
-                  label: 'Thùng rỗng (empty_carton)',
-                  value: '$emptyCount',
-                  icon: Icons.warning_amber_rounded,
-                  detail: 'Chỉ cảnh báo — không cộng vào đơn nhập',
-                ),
-              ];
-              return Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                children: [
-                  for (final card in cards)
-                    SizedBox(
-                      width: (constraints.maxWidth - (cols - 1) * 12) / cols,
-                      child: card,
-                    ),
-                ],
-              );
-            },
-          ),
-          if (fillPercent != null) ...[
-            const SizedBox(height: 12),
-            sectionCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Mức lấp đầy kệ ($matchedZone): ${fillPercent.round()}%',
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 8),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(999),
-                    child: LinearProgressIndicator(
-                      value: fillPercent / 100.0,
-                      minHeight: 10,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-          if (lowWarning) ...[
-            const SizedBox(height: 12),
-            sectionCard(
-              child: const Row(
-                children: [
-                  Icon(Icons.info_outline, color: Color(0xffb54708)),
-                  SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Chưa có dữ liệu chuẩn (zones) từ Colab hoặc không phát hiện sản phẩm rõ ràng. '
-                      'Hãy kiểm tra file /content/shelf_reference_profile.json hoặc thử giảm ngưỡng confidence.',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-          const SizedBox(height: 16),
-          sectionCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    const Text(
-                      'Bảng đối chiếu số thùng & Đề xuất nhập hàng',
-                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
-                    ),
-                    if (!_isAdmin)
-                      FilledButton.icon(
-                        onPressed: _creatingOrder || selectedValidCount == 0 ? null : _createOrder,
-                        icon: _creatingOrder
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                              )
-                            : const Icon(Icons.local_shipping_outlined),
-                        label: Text('Tạo đơn nhập hàng ($selectedValidCount mục)'),
-                      )
-                    else
-                      const Text(
-                        'Chế độ ADMIN: chỉ xem trước, không tạo đơn nhập.',
-                        style: TextStyle(color: Colors.black54),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (rows.isEmpty)
-                  const Text('Không có sản phẩm nào được phát hiện ở ngưỡng confidence hiện tại.')
-                else
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: DataTable(
-                      columns: const [
-                        DataColumn(label: Text('Chọn')),
-                        DataColumn(label: Text('Sản phẩm / Class YOLO')),
-                        DataColumn(label: Text('Chuẩn (Ref)'), numeric: true),
-                        DataColumn(label: Text('Hiện tại'), numeric: true),
-                        DataColumn(label: Text('Thiếu'), numeric: true),
-                        DataColumn(label: Text('Trạng thái')),
-                        DataColumn(label: Text('Đề xuất nhập')),
-                        DataColumn(label: Text('Conf')),
-                        DataColumn(label: Text('Nguồn')),
-                      ],
-                      rows: [
-                        for (var i = 0; i < rows.length; i++)
-                          _buildDataRow(rows[i], i),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ],
       ],
     );
   }
 
-  DataRow _buildDataRow(Json row, int index) {
+  DataRow _buildRow(Json row, int index) {
     final key = _rowKey(row, index);
     final pid = textOf(row, 'product_id');
     final matched = pid.isNotEmpty;
     final refCount = numberOf(row, 'reference_count').round();
     final curCount = numberOf(row, 'current_count').round();
     final missing = numberOf(row, 'missing_count').round();
-    final status = textOf(row, 'status', 'NO_REFERENCE');
     final avgConf = row['avg_confidence'];
-    final confText = avgConf == null ? '—' : '${(numberOf(row, 'avg_confidence') * 100).round()}%';
+    final confText = avgConf == null
+        ? '—'
+        : '${(numberOf(row, 'avg_confidence') * 100).round()}%';
 
     return DataRow(
       cells: [
         DataCell(
           Checkbox(
             value: matched && _selected.contains(key),
-            onChanged: !matched || _isAdmin
+            onChanged: !matched || widget.isAdmin || _ordered
                 ? null
-                : (checked) {
-                    setState(() {
+                : (checked) => setState(() {
                       if (checked == true) {
                         _selected.add(key);
                       } else {
                         _selected.remove(key);
                       }
-                    });
-                  },
+                    }),
           ),
         ),
         DataCell(
           ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 280),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(
-                  textOf(row, 'product_name', textOf(row, 'class_name')),
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                Text(
-                  matched
-                      ? 'PLU ${textOf(row, 'plu')} · ${textOf(row, 'uom', 'thùng')}'
-                      : 'chưa khớp SKU (${textOf(row, 'class_name')})',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: matched ? Colors.black54 : const Color(0xffb54708),
-                  ),
-                ),
-              ],
+            constraints: const BoxConstraints(maxWidth: 260),
+            child: Text(
+              matched
+                  ? '${textOf(row, 'product_name')} (PLU ${textOf(row, 'plu')})'
+                  : '${textOf(row, 'class_name')} (chưa khớp SKU)',
+              overflow: TextOverflow.ellipsis,
             ),
           ),
         ),
         DataCell(Text(refCount > 0 ? '$refCount' : '—')),
         DataCell(Text('$curCount')),
-        DataCell(Text(
-          refCount > 0 ? '$missing' : '—',
-          style: TextStyle(
-            fontWeight: missing > 0 ? FontWeight.w700 : FontWeight.w400,
-            color: missing > 0 ? const Color(0xffb42318) : null,
-          ),
-        )),
-        DataCell(_statusChip(status)),
+        DataCell(Text(refCount > 0 ? '$missing' : '—')),
+        DataCell(_statusChip(textOf(row, 'status', 'NO_REFERENCE'))),
         DataCell(
-          matched && _quantities.containsKey(pid)
-              ? SizedBox(
-                  width: 72,
-                  child: TextField(
-                    controller: _quantities[pid],
-                    enabled: !_isAdmin,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      border: OutlineInputBorder(),
-                    ),
-                    onChanged: (_) => setState(() {}),
-                  ),
-                )
-              : Text('${numberOf(row, 'suggested_uom').round()}'),
+          SizedBox(
+            width: 170,
+            child: matched && _quantities.containsKey(pid)
+                ? Row(
+                    children: [
+                      SizedBox(
+                        width: 60,
+                        child: TextField(
+                          controller: _quantities[pid],
+                          enabled: !widget.isAdmin && !_ordered && !_creatingOrder,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (_) => setState(() {}),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          textOf(row, 'uom', 'thùng'),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  )
+                : Text('${numberOf(row, 'suggested_uom').round()}'),
+          ),
         ),
         DataCell(Text(confText)),
-        DataCell(Text(textOf(row, 'source'))),
       ],
     );
   }
