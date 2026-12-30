@@ -174,9 +174,14 @@ export function createAiShelfAuditRouter(database: Database) {
 
     if (!cvResponse.ok) {
       const detail = await cvResponse.text().catch(() => "");
+      const isTunnelDown =
+        detail.includes("This tunnel isn't connected") ||
+        detail.toLowerCase().includes("<!doctype html");
       throw new HttpError(
         502,
-        `Dịch vụ YOLO trả lỗi HTTP ${cvResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+        isTunnelDown
+          ? "Tunnel Colab (CV_SERVICE_URL) đang ngắt kết nối. Hãy chạy lại cell tunnel trên Colab và cập nhật CV_SERVICE_URL trên Render."
+          : `Dịch vụ YOLO trả lỗi HTTP ${cvResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
         "CV_ERROR",
       );
     }
