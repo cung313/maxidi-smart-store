@@ -82,7 +82,7 @@ function isEmptyCartonLabel(name: string): boolean {
 
 function extractPlu(className: string): string | null {
   const match = className.trim().match(/^(\d{4,10})(?:_|$)/);
-  return match ? match[1] : null;
+  return match?.[1] ?? null;
 }
 
 function toFiniteNumber(value: unknown, fallback = 0): number {
@@ -92,7 +92,7 @@ function toFiniteNumber(value: unknown, fallback = 0): number {
 
 function decodeImageInput(raw: string, fallbackMime: string): { buffer: Buffer; mime: string } {
   const dataUriMatch = raw.match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/s);
-  if (dataUriMatch) {
+  if (dataUriMatch?.[1] && dataUriMatch[2]) {
     return {
       mime: dataUriMatch[1],
       buffer: Buffer.from(dataUriMatch[2], "base64"),
