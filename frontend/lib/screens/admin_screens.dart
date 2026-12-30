@@ -1755,7 +1755,7 @@ class _ShortageList extends ConsumerStatefulWidget {
 }
 
 class _ShortageListState extends ConsumerState<_ShortageList> {
-  late Future<List<Json>> _reports;
+  late Future<Map<String, List<Json>>> _reports;
 
   @override
   void initState() {
@@ -1763,15 +1763,32 @@ class _ShortageListState extends ConsumerState<_ShortageList> {
     _reports = _load();
   }
 
-  Future<List<Json>> _load() async {
-    final response = await ref
-        .read(apiClientProvider)
-        .dio
-        .get<List<dynamic>>('/api/admin/shortage-reports');
-    return asJsonList(response.data);
+  Future<Map<String, List<Json>>> _load() async {
+    final dio = ref.read(apiClientProvider).dio;
+    final results = await Future.wait<List<Json>>([
+      dio
+          .get<List<dynamic>>('/api/admin/warehouse-order-discrepancies')
+          .then((r) => asJsonList(r.data)),
+      dio
+          .get<List<dynamic>>('/api/admin/shortage-reports')
+          .then((r) => asJsonList(r.data))
+          .catchError((_) => <Json>[]),
+    ]);
+    return {'discrepancies': results[0], 'shortages': results[1]};
   }
 
   void _reload() => setState(() => _reports = _load());
+
+  Future<void> _reviewDiscrepancy(Json item) async {
+    final updated = await showDialog<bool>(
+      context: context,
+      builder: (context) => _DiscrepancyReviewDialog(discrepancy: item),
+    );
+    if (updated == true && mounted) {
+      _reload();
+      _adminNotice(context, 'Đã xử lý phiếu báo sai sót.');
+    }
+  }
 
   Future<void> _details(Json report) async {
     try {
@@ -1792,8 +1809,21 @@ class _ShortageListState extends ConsumerState<_ShortageList> {
     }
   }
 
+  String _discrepancyLabel(String status) => switch (status) {
+    'PENDING' => 'Chờ duyệt sai sót',
+    'APPROVED' => 'Đã duyệt & trừ tồn',
+    'REJECTED' => 'Đã từ chối',
+    _ => status,
+  };
+
+  Color _discrepancyBg(String status) => switch (status) {
+    'PENDING' => const Color(0xffffe8e7),
+    'APPROVED' => const Color(0xffe6f4f1),
+    _ => const Color(0xfff1f5f9),
+  };
+
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<Json>>(
+  Widget build(BuildContext context) => FutureBuilder<Map<String, List<Json>>>(
     future: _reports,
     builder: (context, snapshot) {
       if (snapshot.hasError) {
@@ -1802,13 +1832,53 @@ class _ShortageListState extends ConsumerState<_ShortageList> {
       if (!snapshot.hasData) {
         return const Center(child: CircularProgressIndicator());
       }
-      if (snapshot.data!.isEmpty) {
+      final discrepancies = snapshot.data!['discrepancies'] ?? const <Json>[];
+      final shortages = snapshot.data!['shortages'] ?? const <Json>[];
+      if (discrepancies.isEmpty && shortages.isEmpty) {
         return const Center(child: Text('Chưa có báo cáo thiếu hàng.'));
       }
       return ListView(
         padding: const EdgeInsets.all(18),
         children: [
-          for (final report in snapshot.data!)
+          for (final item in discrepancies) ...[
+            Builder(
+              builder: (context) {
+                final rawItems = item['items_json'];
+                final lines = rawItems is List
+                    ? asJsonList(rawItems)
+                    : const <Json>[];
+                final status = textOf(item, 'status');
+                final note = textOf(item, 'note');
+                return Card(
+                  color: status == 'PENDING' ? const Color(0xfffff5f5) : null,
+                  child: ListTile(
+                    onTap: () => _reviewDiscrepancy(item),
+                    leading: Icon(
+                      status == 'PENDING'
+                          ? Icons.warning_amber_rounded
+                          : Icons.fact_check_outlined,
+                      color: status == 'PENDING'
+                          ? const Color(0xffb42318)
+                          : const Color(0xff0f5132),
+                    ),
+                    title: Text(
+                      '${textOf(item, 'po_code')} · ${textOf(item, 'store_code')} ${textOf(item, 'store_name')}',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      '${lines.length} mặt hàng báo thiếu/hỏng · ${textOf(item, 'reported_by_username')} · ${formatDateTimeVn(textOf(item, 'created_at'))}'
+                      '${note.isNotEmpty ? '\nGhi chú: $note' : ''}',
+                    ),
+                    trailing: Chip(
+                      label: Text(_discrepancyLabel(status)),
+                      backgroundColor: _discrepancyBg(status),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+          for (final report in shortages)
             Card(
               child: ListTile(
                 onTap: () => _details(report),
@@ -1831,6 +1901,186 @@ class _ShortageListState extends ConsumerState<_ShortageList> {
       );
     },
   );
+}
+
+class _DiscrepancyReviewDialog extends ConsumerStatefulWidget {
+  const _DiscrepancyReviewDialog({required this.discrepancy});
+
+  final Json discrepancy;
+
+  @override
+  ConsumerState<_DiscrepancyReviewDialog> createState() =>
+      _DiscrepancyReviewDialogState();
+}
+
+class _DiscrepancyReviewDialogState
+    extends ConsumerState<_DiscrepancyReviewDialog> {
+  final _noteController = TextEditingController();
+  bool _submitting = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit(String action) async {
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      final orderId = textOf(widget.discrepancy, 'wh_order_id');
+      final note = _noteController.text.trim();
+      await ref
+          .read(apiClientProvider)
+          .dio
+          .post<dynamic>(
+            '/api/admin/warehouse-orders/$orderId/discrepancy/review',
+            data: {
+              'action': action,
+              if (note.isNotEmpty) 'review_note': note,
+            },
+          );
+      if (mounted) Navigator.of(context).pop(true);
+    } on DioException catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = apiError(error);
+          _submitting = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.discrepancy;
+    final status = textOf(item, 'status');
+    final isPending = status == 'PENDING';
+    final rawItems = item['items_json'];
+    final lines = rawItems is List ? asJsonList(rawItems) : const <Json>[];
+    final overallNote = textOf(item, 'note');
+    final reviewNote = textOf(item, 'review_note');
+
+    return AlertDialog(
+      title: Text('Kiểm duyệt sai sót · ${textOf(item, 'po_code')}'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${textOf(item, 'store_code')} · ${textOf(item, 'store_name')}',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              Text(
+                'Người báo: ${textOf(item, 'reported_by_username')} · ${formatDateTimeVn(textOf(item, 'created_at'))}',
+              ),
+              if (overallNote.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text('Ghi chú cửa hàng: $overallNote'),
+              ],
+              const SizedBox(height: 12),
+              const Text(
+                'Danh sách mặt hàng báo thiếu / hư hỏng:',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              for (final line in lines) ...[
+                Builder(
+                  builder: (context) {
+                    final qty = numberOf(line, 'missing_qty');
+                    final qtyText = qty == qty.roundToDouble()
+                        ? qty.toInt().toString()
+                        : qty.toString();
+                    final lineNote = textOf(line, 'note');
+                    return Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xfffff5f5),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xfffecdca)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${textOf(line, 'plu')} · ${textOf(line, 'product_name')}',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Báo thiếu / hỏng: -$qtyText (sẽ trừ khỏi tồn kho cửa hàng nếu duyệt)',
+                            style: const TextStyle(color: Color(0xffb42318)),
+                          ),
+                          if (lineNote.isNotEmpty) Text('Lý do: $lineNote'),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
+              if (isPending) ...[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _noteController,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Ghi chú kiểm duyệt (tùy chọn)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ] else if (reviewNote.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text('Ghi chú duyệt: $reviewNote'),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: Color(0xffb42318)),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Đóng'),
+        ),
+        if (isPending) ...[
+          OutlinedButton(
+            onPressed: _submitting ? null : () => _submit('REJECT'),
+            child: const Text('Từ chối'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xffb42318),
+            ),
+            onPressed: _submitting ? null : () => _submit('APPROVE'),
+            child: _submitting
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Text('Duyệt & trừ tồn'),
+          ),
+        ],
+      ],
+    );
+  }
 }
 
 class _ShortageDetailDialog extends ConsumerStatefulWidget {
