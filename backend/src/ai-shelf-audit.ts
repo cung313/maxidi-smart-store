@@ -162,6 +162,9 @@ export function createAiShelfAuditRouter(database: Database) {
     try {
       cvResponse = await fetch(`${cvServiceUrl}/analyze`, {
         method: "POST",
+        headers: {
+          "ngrok-skip-browser-warning": "1",
+        },
         body: form,
         signal: AbortSignal.timeout(90_000),
       });
@@ -221,14 +224,45 @@ export function createAiShelfAuditRouter(database: Database) {
         });
       }
     }
+const referenceTargetSchema = z.object({
+  product_name: z.string().trim().max(300).optional(),
+  plu: z.string().trim().max(32).nullable().optional(),
+  target_layers: z.number().finite().nonnegative().max(10000),
+  uom: z.string().trim().max(64).optional(),
+});
 
-    const plus = Array.from(
-      new Set(
-        rawComparison
-          .map((item) => extractPlu(item.class_name ?? ""))
-          .filter((value): value is string => Boolean(value)),
-      ),
-    );
+const analyzeSchema = z.object({
+  image_base64: z.string().min(32).max(15_000_000).optional(),
+  image_data_uri: z.string().min(32).max(15_000_000).optional(),
+  mime_type: z.enum(["image/jpeg", "image/png", "image/webp"]).default("image/jpeg"),
+  filename: z.string().trim().min(1).max(180).default("shelf_report.jpg"),
+  confidence: z.number().finite().min(0.05).max(0.95).default(0.35),
+  zone_code: z.string().trim().max(64).nullable().optional(),
+  store_id: uuidSchema.optional(),
+  reference_targets: z.array(referenceTargetSchema).max(200).optional(),
+}).refine(
+  (value) => Boolean(value.image_base64 || value.image_data_uri),
+  "Vui lòng gửi image_base64 hoặc image_data_uri.",
+);
+    // Gom định mức từ Quản lý ảnh mẫu kệ đầy (ưu tiên theo PLU)
+    const targetByPlu = new Map<string, { target: number; name: string; uom: string }>();
+    for (const t of body.reference_targets ?? []) {
+      const plu = t.plu?.trim();
+      const target = Math.max(0, Math.round(t.target_layers));
+      if (plu && target > 0) {
+        targetByPlu.set(plu, {
+          target,
+          name: (t.product_name ?? plu).trim(),
+          uom: (t.uom ?? "thùng").trim() || "thùng",
+        });
+      }
+    }
+
+    // Hợp nhất PLU từ kết quả YOLO + định mức của khu kệ
+    const detectedPlus = rawComparison
+      .map((item) => extractPlu(item.class_name ?? ""))
+      .filter((value): value is string => Boolean(value));
+    const plus = Array.from(new Set([...detectedPlus, ...targetByPlu.keys()]));
 
     const productByPlu = new Map<string, DbProductRow>();
     if (plus.length > 0) {
@@ -254,12 +288,17 @@ export function createAiShelfAuditRouter(database: Database) {
 
     let totalRef = 0;
     let totalCapped = 0;
+    const seenTargetPlus = new Set<string>();
 
     const comparison: ComparisonRow[] = rawComparison.map((item) => {
       const className = String(item.class_name ?? "").trim();
       const plu = extractPlu(className);
       const dbRow = plu ? productByPlu.get(plu) : undefined;
-      const referenceCount = Math.max(0, Math.round(toFiniteNumber(item.reference_count, 0)));
+      const planTarget = plu ? targetByPlu.get(plu) : undefined;
+      if (plu && planTarget) seenTargetPlus.add(plu);
+
+      const cvRef = Math.max(0, Math.round(toFiniteNumber(item.reference_count, 0)));
+      const referenceCount = planTarget ? planTarget.target : cvRef;
       const currentCount = Math.max(0, Math.round(toFiniteNumber(item.current_count, 0)));
 
       let missingCount = 0;
@@ -275,8 +314,8 @@ export function createAiShelfAuditRouter(database: Database) {
         class_name: className,
         plu: dbRow?.plu ?? plu,
         product_id: dbRow?.product_id ?? null,
-        product_name: dbRow?.product_name ?? className,
-        uom: dbRow?.uom ?? "thùng",
+        product_name: dbRow?.product_name ?? planTarget?.name ?? className,
+        uom: dbRow?.uom ?? planTarget?.uom ?? "thùng",
         reference_count: referenceCount,
         current_count: currentCount,
         missing_count: missingCount,
@@ -291,6 +330,32 @@ export function createAiShelfAuditRouter(database: Database) {
         source: referenceCount > 0 ? "YOLO_REF" : "YOLO_COUNT",
       };
     });
+
+    // Thêm các SKU có trong định mức kệ nhưng YOLO không thấy (hiện tại = 0 -> thiếu đủ định mức)
+    for (const [plu, planTarget] of targetByPlu.entries()) {
+      if (seenTargetPlus.has(plu)) continue;
+      const dbRow = productByPlu.get(plu);
+      totalRef += planTarget.target;
+      comparison.push({
+        class_name: `${plu}_not_detected`,
+        plu,
+        product_id: dbRow?.product_id ?? null,
+        product_name: dbRow?.product_name ?? planTarget.name,
+        uom: dbRow?.uom ?? planTarget.uom,
+        reference_count: planTarget.target,
+        current_count: 0,
+        missing_count: planTarget.target,
+        suggested_uom: planTarget.target,
+        status: "MISSING",
+        avg_confidence: null,
+        max_confidence: null,
+        db_current_qty: dbRow?.current_qty == null ? null : toFiniteNumber(dbRow.current_qty, 0),
+        db_min_qty: dbRow?.min_qty == null ? null : toFiniteNumber(dbRow.min_qty, 0),
+        db_max_qty: dbRow?.max_qty == null ? null : toFiniteNumber(dbRow.max_qty, 0),
+        match_status: dbRow ? "MATCHED" : "UNMATCHED_SKU",
+        source: "YOLO_REF",
+      });
+    }
 
     const sortRank: Record<ComparisonRow["status"], number> = {
       MISSING: 0,
@@ -321,51 +386,11 @@ export function createAiShelfAuditRouter(database: Database) {
       ? Math.round((totalCapped / totalRef) * 100)
       : (cvData.shelf_fill_percent == null ? null : Math.round(toFiniteNumber(cvData.shelf_fill_percent, 0)));
 
-    const lowConfidenceWarning = totalDetections === 0 || (totalRef === 0 && comparison.every((row) => row.reference_count === 0));
-
-    let orderSuggestions: ComparisonRow[] = comparison.filter((row) => row.product_id !== null && row.suggested_uom > 0);
-
-    if (lowConfidenceWarning && orderSuggestions.length === 0) {
-      const lowStock = await database.query<DbProductRow & { suggested_uom_qty: number | string }>(
-        `SELECT status.product_id,
-                product.plu,
-                product.name AS product_name,
-                COALESCE(NULLIF(product.uom, ''), 'thùng') AS uom,
-                status.current_qty,
-                status.min_qty,
-                status.max_qty,
-                GREATEST(1, CEIL((status.max_qty - status.current_qty) / COALESCE(NULLIF(product.qty_per_uom, 0), 1))) AS suggested_uom_qty
-         FROM v_store_shelf_status AS status
-         JOIN products AS product ON product.id = status.product_id
-         WHERE status.store_id = $1
-           AND status.current_qty < status.min_qty
-         ORDER BY (status.max_qty - status.current_qty) DESC
-         LIMIT 20`,
-        [storeId],
-      );
-      orderSuggestions = lowStock.rows.map((row) => {
-        const qty = Math.max(1, Math.round(toFiniteNumber(row.suggested_uom_qty, 1)));
-        return {
-          class_name: `${row.plu}_${row.product_name}`,
-          plu: row.plu,
-          product_id: row.product_id,
-          product_name: row.product_name,
-          uom: row.uom,
-          reference_count: 0,
-          current_count: Math.round(toFiniteNumber(row.current_qty, 0)),
-          missing_count: qty,
-          suggested_uom: qty,
-          status: "MISSING",
-          avg_confidence: null,
-          max_confidence: null,
-          db_current_qty: toFiniteNumber(row.current_qty, 0),
-          db_min_qty: toFiniteNumber(row.min_qty, 0),
-          db_max_qty: toFiniteNumber(row.max_qty, 0),
-          match_status: "MATCHED",
-          source: "LOW_STOCK_DB",
-        };
-      });
-    }
+    // Chỉ cảnh báo khi YOLO thực sự không nhận diện được box nào (KHÔNG trộn tồn kho thấp toàn cửa hàng vào kệ mì)
+    const lowConfidenceWarning = totalDetections === 0;
+    const orderSuggestions: ComparisonRow[] = comparison.filter(
+      (row) => row.product_id !== null && row.suggested_uom > 0,
+    );
 
     const annotatedRaw = cvData.annotated_image_base64 ?? cvData.annotated_image ?? null;
     const annotatedImageBase64 = annotatedRaw
@@ -376,7 +401,7 @@ export function createAiShelfAuditRouter(database: Database) {
       model_name: cvData.model ?? "best.pt",
       num_classes: cvData.num_classes ?? null,
       zone_code: cvData.zone_code ?? (body.zone_code && body.zone_code !== "AUTO" ? body.zone_code.toUpperCase() : null),
-      zone_match_mode: cvData.zone_match_mode ?? "none",
+      zone_match_mode: cvData.zone_match_mode ?? (targetByPlu.size > 0 ? "planogram" : "none"),
       available_zones: cvData.available_zones ?? [],
       confidence_threshold: body.confidence,
       total_detections: totalDetections,
