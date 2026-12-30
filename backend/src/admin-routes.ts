@@ -571,7 +571,33 @@ export function createAdminRouter(database: Database) {
   });
 
   router.patch("/warehouse-orders/:orderId/status", async (request, response) => {
-    const discrepancyReviewSchema = z.object({
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(warehouseOrderStatusSchema, request.body);
+    const order = await inTransaction(database, async (client) => {
+      const current = await client.query<{ status: string }>(
+        "SELECT status FROM warehouse_orders WHERE id = $1 FOR UPDATE",
+        [orderId],
+      );
+      const currentStatus = current.rows[0]?.status;
+      if (!currentStatus) {
+        throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
+      }
+      const allowed = body.status === "REJECTED" || body.status === "CANCELLED"
+        ? ["PENDING", "APPROVED"].includes(currentStatus)
+        : currentStatus === (body.status === "APPROVED" ? "PENDING" : "APPROVED");
+      if (!allowed) {
+        throw new HttpError(409, "Invalid warehouse order status transition", "INVALID_STATUS_TRANSITION");
+      }
+      const updated = await client.query(
+        "UPDATE warehouse_orders SET status = $2, status_reason = $3 WHERE id = $1 RETURNING *",
+        [orderId, body.status, body.reason ?? null],
+      );
+      return updated.rows[0];
+    });
+    response.json(order);
+  });
+
+  const discrepancyReviewSchema = z.object({
     action: z.enum(["APPROVE", "REJECT"]),
     review_note: z.string().trim().max(2000).optional(),
   });
@@ -594,7 +620,7 @@ export function createAdminRouter(database: Database) {
   router.post("/warehouse-orders/:orderId/discrepancy/review", async (request, response) => {
     const orderId = parse(uuidSchema, request.params.orderId);
     const body = parse(discrepancyReviewSchema, request.body);
-    const reviewerId = request.principal!.userId;
+    const reviewerId = request.principal!.id;
 
     const outcome = await inTransaction(database, async (client) => {
       const discRes = await client.query<{
@@ -616,8 +642,8 @@ export function createAdminRouter(database: Database) {
       }
 
       if (body.action === "APPROVE") {
-        // Trừ đúng số thiếu trên tồn kho cửa hàng và cập nhật actual_received trên đơn kho
-        for (const item of disc.items_json) {
+        const items = Array.isArray(disc.items_json) ? disc.items_json : [];
+        for (const item of items) {
           const qty = Number(item.missing_qty);
           if (!Number.isFinite(qty) || qty <= 0) continue;
 
@@ -631,7 +657,7 @@ export function createAdminRouter(database: Database) {
 
           await client.query(
             `UPDATE warehouse_order_items
-             SET actual_received_retail_qty = GREATEST(0, actual_received_retail_qty - $3)
+             SET actual_received_retail_qty = GREATEST(0, COALESCE(actual_received_retail_qty, 0) - $3)
              WHERE wh_order_id = $1 AND product_id = $2`,
             [orderId, item.product_id, qty],
           );
@@ -673,32 +699,6 @@ export function createAdminRouter(database: Database) {
 
     response.json(outcome);
   });
-    const orderId = parse(uuidSchema, request.params.orderId);
-    const body = parse(warehouseOrderStatusSchema, request.body);
-    const order = await inTransaction(database, async (client) => {
-      const current = await client.query<{ status: string }>(
-        "SELECT status FROM warehouse_orders WHERE id = $1 FOR UPDATE",
-        [orderId],
-      );
-      const currentStatus = current.rows[0]?.status;
-      if (!currentStatus) {
-        throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
-      }
-      const allowed = body.status === "REJECTED" || body.status === "CANCELLED"
-        ? ["PENDING", "APPROVED"].includes(currentStatus)
-        : currentStatus === (body.status === "APPROVED" ? "PENDING" : "APPROVED");
-      if (!allowed) {
-        throw new HttpError(409, "Invalid warehouse order status transition", "INVALID_STATUS_TRANSITION");
-      }
-      const updated = await client.query(
-        "UPDATE warehouse_orders SET status = $2, status_reason = $3 WHERE id = $1 RETURNING *",
-        [orderId, body.status, body.reason ?? null],
-      );
-      return updated.rows[0];
-    });
-    response.json(order);
-  });
-
   router.get("/shortage-reports", async (request, response) => {
     const status = queryString(request.query.status);
     const result = await database.query(
