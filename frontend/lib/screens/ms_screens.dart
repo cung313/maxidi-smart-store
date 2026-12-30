@@ -3087,6 +3087,9 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
   final Map<String, TextEditingController> _lineNotes = {};
   bool _busy = false;
 
+  bool get _isDiscrepancyMode => textOf(widget.order, 'status') == 'RECEIVED_OK';
+  bool get _isPendingReview => textOf(widget.order, 'status') == 'RECEIVED_ISSUE';
+
   @override
   void initState() {
     super.initState();
@@ -3119,6 +3122,65 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
   }
 
   Future<void> _save() async {
+    final evidence = _evidenceUrl.text.trim();
+    if (evidence.isNotEmpty && Uri.tryParse(evidence)?.hasScheme != true) {
+      _notice(context, 'Ảnh chứng từ cần là URL hợp lệ.');
+      return;
+    }
+
+    if (_isPendingReview) {
+      _notice(context, 'Đơn này đang có phiếu báo sai sót chờ Admin duyệt.');
+      return;
+    }
+
+    if (_isDiscrepancyMode) {
+      final missingItems = <Json>[];
+      for (final line in widget.lines) {
+        final id = textOf(line, 'product_id');
+        final missing = double.tryParse(_damaged[id]!.text.trim());
+        if (missing == null || missing < 0) {
+          _notice(context, 'SL thiếu / hư hỏng phải là số không âm.');
+          return;
+        }
+        if (missing > 0) {
+          missingItems.add({
+            'product_id': id,
+            'missing_qty': missing,
+            if (_lineNotes[id]!.text.trim().isNotEmpty)
+              'note': _lineNotes[id]!.text.trim(),
+          });
+        }
+      }
+      if (missingItems.isEmpty) {
+        _notice(context, 'Nhập SL thiếu / hư hỏng > 0 cho ít nhất 1 sản phẩm.');
+        return;
+      }
+      setState(() => _busy = true);
+      try {
+        await ref
+            .read(apiClientProvider)
+            .dio
+            .post<Json>(
+              '/api/ms/warehouse-orders/${textOf(widget.order, 'id')}/discrepancy',
+              data: {
+                if (_note.text.trim().isNotEmpty) 'note': _note.text.trim(),
+                if (evidence.isNotEmpty) 'evidence_image_url': evidence,
+                'items': missingItems,
+              },
+            );
+        if (mounted) {
+          Navigator.of(context).pop();
+          widget.onSaved();
+          _notice(context, 'Đã gửi phiếu báo sai sót chờ Admin duyệt.');
+        }
+      } on DioException catch (error) {
+        if (mounted) _notice(context, apiError(error));
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+      return;
+    }
+
     final receiptItems = <Json>[];
     for (final line in widget.lines) {
       final id = textOf(line, 'product_id');
@@ -3135,11 +3197,6 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
         if (_lineNotes[id]!.text.trim().isNotEmpty)
           'note': _lineNotes[id]!.text.trim(),
       });
-    }
-    final evidence = _evidenceUrl.text.trim();
-    if (evidence.isNotEmpty && Uri.tryParse(evidence)?.hasScheme != true) {
-      _notice(context, 'Ảnh chứng từ cần là URL hợp lệ.');
-      return;
     }
     setState(() => _busy = true);
     try {
@@ -3172,12 +3229,38 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: Text('Kiểm nhận · ${textOf(widget.order, 'po_code')}'),
+    title: Text(
+      _isDiscrepancyMode || _isPendingReview
+          ? 'Báo sai sót · ${textOf(widget.order, 'po_code')}'
+          : 'Kiểm nhận · ${textOf(widget.order, 'po_code')}',
+    ),
     content: SizedBox(
       width: 680,
       child: SingleChildScrollView(
         child: Column(
           children: [
+            if (_isDiscrepancyMode)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Đơn đã cộng tồn kho theo SL dự kiến. Chỉ nhập SL thiếu / hư hỏng — khi Admin duyệt, hệ thống sẽ tự trừ tồn kho tương ứng.',
+                    style: TextStyle(color: Color(0xff8a5600)),
+                  ),
+                ),
+              ),
+            if (_isPendingReview)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Đơn này đang có phiếu báo sai sót chờ Admin kiểm duyệt.',
+                    style: TextStyle(color: Color(0xffb42318), fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ),
             for (final line in widget.lines) ...[
               Align(
                 alignment: Alignment.centerLeft,
@@ -3192,11 +3275,15 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
                   Expanded(
                     child: TextField(
                       controller: _received[textOf(line, 'product_id')],
+                      readOnly: _isDiscrepancyMode || _isPendingReview,
                       keyboardType: const TextInputType.numberWithOptions(
                         decimal: true,
                       ),
-                      decoration: const InputDecoration(
-                        labelText: 'SL thực nhận',
+                      decoration: InputDecoration(
+                        labelText: _isDiscrepancyMode || _isPendingReview
+                            ? 'SL đã cộng tồn'
+                            : 'SL thực nhận',
+                        filled: _isDiscrepancyMode || _isPendingReview,
                       ),
                     ),
                   ),
@@ -3204,11 +3291,14 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
                   Expanded(
                     child: TextField(
                       controller: _damaged[textOf(line, 'product_id')],
+                      readOnly: _isPendingReview,
                       keyboardType: const TextInputType.numberWithOptions(
                         decimal: true,
                       ),
-                      decoration: const InputDecoration(
-                        labelText: 'SL hư hỏng',
+                      decoration: InputDecoration(
+                        labelText: _isDiscrepancyMode || _isPendingReview
+                            ? 'SL thiếu / hư hỏng'
+                            : 'SL hư hỏng',
                       ),
                     ),
                   ),
@@ -3217,6 +3307,7 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
               const SizedBox(height: 8),
               TextField(
                 controller: _lineNotes[textOf(line, 'product_id')],
+                readOnly: _isPendingReview,
                 decoration: const InputDecoration(
                   labelText: 'Ghi chú dòng hàng',
                 ),
@@ -3225,6 +3316,7 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
             ],
             TextField(
               controller: _evidenceUrl,
+              readOnly: _isPendingReview,
               decoration: const InputDecoration(
                 labelText: 'URL ảnh biên nhận (API nhận URL ảnh)',
                 prefixIcon: Icon(Icons.image_outlined),
@@ -3233,6 +3325,7 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
             const SizedBox(height: 10),
             TextField(
               controller: _note,
+              readOnly: _isPendingReview,
               maxLines: 2,
               decoration: const InputDecoration(labelText: 'Ghi chú chung'),
             ),
@@ -3246,8 +3339,16 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
         child: const Text('Hủy'),
       ),
       FilledButton(
-        onPressed: _busy ? null : _save,
-        child: Text(_busy ? 'Đang gửi…' : 'Gửi phiếu kiểm nhận'),
+        onPressed: _busy || _isPendingReview ? null : _save,
+        child: Text(
+          _isPendingReview
+              ? 'Đang chờ Admin duyệt'
+              : _busy
+                  ? 'Đang gửi…'
+                  : _isDiscrepancyMode
+                      ? 'Gửi phiếu báo sai sót'
+                      : 'Gửi phiếu kiểm nhận',
+        ),
       ),
     ],
   );
