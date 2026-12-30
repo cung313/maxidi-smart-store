@@ -487,6 +487,106 @@ export function createMSRouter(database: Database) {
   });
 
   router.post("/warehouse-orders/:orderId/receive", async (request, response) => {
+    const discrepancySchema = z.object({
+    note: z.string().trim().max(4000).optional(),
+    evidence_image_url: z.string().url().max(4000).optional(),
+    items: z.array(z.object({
+      product_id: uuidSchema,
+      missing_qty: z.number().finite().positive().max(1_000_000),
+      note: z.string().trim().max(2000).optional(),
+    })).min(1).max(500),
+  });
+
+  router.post("/warehouse-orders/:orderId/discrepancy", async (request, response) => {
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(discrepancySchema, request.body);
+    const storeId = request.principal!.storeId!;
+    const userId = request.principal!.userId;
+
+    const created = await inTransaction(database, async (client) => {
+      const orderRes = await client.query<{ status: string; store_id: string }>(
+        "SELECT status, store_id FROM warehouse_orders WHERE id = $1 FOR UPDATE",
+        [orderId],
+      );
+      const order = orderRes.rows[0];
+      if (!order || order.store_id !== storeId) {
+        throw new HttpError(404, "Warehouse order not found", "NOT_FOUND");
+      }
+      if (!["RECEIVED_OK", "DELIVERED"].includes(order.status)) {
+        throw new HttpError(409, "Chỉ báo sai sót cho đơn đã nhận.", "INVALID_STATUS_TRANSITION");
+      }
+
+      const pendingRes = await client.query(
+        "SELECT id FROM warehouse_order_discrepancies WHERE wh_order_id = $1 AND status = 'PENDING' LIMIT 1",
+        [orderId],
+      );
+      if (pendingRes.rows[0]) {
+        throw new HttpError(409, "Đơn này đang có phiếu sai sót chờ Admin duyệt.", "DUPLICATE_DISCREPANCY");
+      }
+
+      const lineRes = await client.query<{
+        product_id: string;
+        expected_retail_qty: string;
+        actual_received_retail_qty: string;
+        plu: string;
+        product_name: string;
+      }>(
+        `SELECT line.product_id, line.expected_retail_qty, line.actual_received_retail_qty,
+                p.plu, p.name AS product_name
+         FROM warehouse_order_items AS line
+         JOIN products AS p ON p.id = line.product_id
+         WHERE line.wh_order_id = $1`,
+        [orderId],
+      );
+      const lineByProduct = new Map(lineRes.rows.map((row) => [row.product_id, row]));
+
+      const normalizedItems = body.items.map((item) => {
+        const line = lineByProduct.get(item.product_id);
+        if (!line) {
+          throw new HttpError(400, "Sản phẩm không nằm trong đơn hàng.", "VALIDATION_ERROR");
+        }
+        const receivedSoFar = Number(line.actual_received_retail_qty || line.expected_retail_qty);
+        if (item.missing_qty > receivedSoFar) {
+          throw new HttpError(
+            400,
+            `Số lượng báo thiếu của ${line.plu} (${item.missing_qty}) vượt quá số đã nhận (${receivedSoFar}).`,
+            "VALIDATION_ERROR",
+          );
+        }
+        return {
+          product_id: item.product_id,
+          plu: line.plu,
+          product_name: line.product_name,
+          missing_qty: item.missing_qty,
+          note: item.note ?? null,
+        };
+      });
+
+      const inserted = await client.query(
+        `INSERT INTO warehouse_order_discrepancies
+           (wh_order_id, store_id, status, note, evidence_image_url, items_json, reported_by)
+         VALUES ($1, $2, 'PENDING', $3, $4, $5::jsonb, $6)
+         RETURNING *`,
+        [
+          orderId,
+          storeId,
+          body.note ?? null,
+          body.evidence_image_url ?? null,
+          JSON.stringify(normalizedItems),
+          userId,
+        ],
+      );
+
+      await client.query(
+        "UPDATE warehouse_orders SET status = 'RECEIVED_ISSUE', status_reason = $2 WHERE id = $1",
+        [orderId, body.note ?? "Cửa hàng báo thiếu/hư hỏng, chờ Admin duyệt"],
+      );
+
+      return inserted.rows[0];
+    });
+
+    response.status(201).json(created);
+  });
     const orderId = parse(uuidSchema, request.params.orderId);
     const body = parse(receiptSchema, request.body);
     const uniqueIds = new Set(body.items.map((item) => item.product_id));
