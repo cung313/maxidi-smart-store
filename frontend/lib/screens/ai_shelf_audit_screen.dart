@@ -332,7 +332,7 @@ class _YoloReportDialog extends ConsumerStatefulWidget {
     required this.viewOnly,
   });
 
-  final Json? report; // null = test ảnh lẻ từ máy
+  final Json? report;
   final Json? plan;
   final List<Json> zones;
   final String? storeId;
@@ -523,11 +523,7 @@ class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
   }
 
   List<Json> _displayRows(Json data) {
-    final comparison = asJsonList(data['comparison']);
-    final fallback = asJsonList(data['order_suggestions'])
-        .where((row) => textOf(row, 'source') == 'LOW_STOCK_DB')
-        .toList();
-    return [...comparison, ...fallback];
+    return asJsonList(data['comparison']);
   }
 
   Future<void> _analyzeYolo() async {
@@ -545,6 +541,13 @@ class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
     });
 
     try {
+      final matchedZones = widget.zones
+          .where((z) => textOf(z, 'zone_code').toUpperCase() == _selectedZone.toUpperCase())
+          .toList();
+      final targets = matchedZones.isEmpty
+          ? <Json>[]
+          : asJsonList(matchedZones.first['target_config_json']);
+
       final response = await ref.read(apiClientProvider).dio.post<Json>(
             '/api/ms/ai-shelf-audit/analyze',
             data: {
@@ -553,6 +556,7 @@ class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
               'filename': _reportFilename,
               'confidence': double.parse(_confidence.toStringAsFixed(2)),
               if (_selectedZone != 'AUTO') 'zone_code': _selectedZone,
+              if (targets.isNotEmpty) 'reference_targets': targets,
               if (widget.isAdmin && widget.storeId != null) 'store_id': widget.storeId,
             },
             options: Options(receiveTimeout: const Duration(seconds: 95)),
@@ -696,26 +700,7 @@ class _YoloReportDialogState extends ConsumerState<_YoloReportDialog> {
       }
       return (int.tryParse(_quantities[pid]?.text.trim() ?? '') ?? 0) > 0;
     }).length;
-final matchedZones = widget.zones
-          .where((z) => textOf(z, 'zone_code').toUpperCase() == _selectedZone.toUpperCase())
-          .toList();
-      final targets = matchedZones.isEmpty
-          ? <Json>[]
-          : asJsonList(matchedZones.first['target_config_json']);
 
-      final response = await ref.read(apiClientProvider).dio.post<Json>(
-            '/api/ms/ai-shelf-audit/analyze',
-            data: {
-              'image_base64': base64Encode(_reportImage!),
-              'mime_type': _reportMime,
-              'filename': _reportFilename,
-              'confidence': double.parse(_confidence.toStringAsFixed(2)),
-              if (_selectedZone != 'AUTO') 'zone_code': _selectedZone,
-              if (targets.isNotEmpty) 'reference_targets': targets,
-              if (widget.isAdmin && widget.storeId != null) 'store_id': widget.storeId,
-            },
-            options: Options(receiveTimeout: const Duration(seconds: 95)),
-          );
     return AlertDialog(
       backgroundColor: Colors.white,
       titleTextStyle: Theme.of(context)
@@ -872,7 +857,7 @@ final matchedZones = widget.zones
                 const SizedBox(height: 8),
                 Text(
                   fill == null
-                      ? '% lấp đầy kệ: — (chưa có shelf_reference_profile.json trên Colab)'
+                      ? '% lấp đầy kệ: — (chưa có định mức PLU trong Quản lý ảnh mẫu kệ đầy)'
                       : '% lấp đầy kệ: ${fill.toStringAsFixed(0)}%',
                 ),
                 if (fill != null) LinearProgressIndicator(value: fill / 100),
