@@ -487,7 +487,29 @@ export function createMSRouter(database: Database) {
   });
 
   router.post("/warehouse-orders/:orderId/receive", async (request, response) => {
-    const discrepancySchema = z.object({
+    const orderId = parse(uuidSchema, request.params.orderId);
+    const body = parse(receiptSchema, request.body);
+    const uniqueIds = new Set(body.items.map((item) => item.product_id));
+    if (uniqueIds.size !== body.items.length) {
+      throw new HttpError(400, "Duplicate receipt lines are not allowed", "VALIDATION_ERROR");
+    }
+    const receipt = await receiveWarehouseOrder(database, {
+      orderId,
+      storeId: request.principal!.storeId!,
+      userId: request.principal!.id,
+      note: body.note,
+      evidenceImageUrl: body.evidence_image_url,
+      items: body.items.map((item) => ({
+        productId: item.product_id,
+        receivedQty: item.received_qty,
+        damagedQty: item.damaged_qty,
+        note: item.note,
+      })),
+    });
+    response.json(receipt);
+  });
+
+  const discrepancySchema = z.object({
     note: z.string().trim().max(4000).optional(),
     evidence_image_url: z.string().url().max(4000).optional(),
     items: z.array(z.object({
@@ -500,8 +522,12 @@ export function createMSRouter(database: Database) {
   router.post("/warehouse-orders/:orderId/discrepancy", async (request, response) => {
     const orderId = parse(uuidSchema, request.params.orderId);
     const body = parse(discrepancySchema, request.body);
+    const uniqueIds = new Set(body.items.map((item) => item.product_id));
+    if (uniqueIds.size !== body.items.length) {
+      throw new HttpError(400, "Không được báo trùng sản phẩm trong cùng một phiếu.", "VALIDATION_ERROR");
+    }
     const storeId = request.principal!.storeId!;
-    const userId = request.principal!.userId;
+    const userId = request.principal!.id;
 
     const created = await inTransaction(database, async (client) => {
       const orderRes = await client.query<{ status: string; store_id: string }>(
@@ -527,7 +553,7 @@ export function createMSRouter(database: Database) {
       const lineRes = await client.query<{
         product_id: string;
         expected_retail_qty: string;
-        actual_received_retail_qty: string;
+        actual_received_retail_qty: string | null;
         plu: string;
         product_name: string;
       }>(
@@ -545,7 +571,8 @@ export function createMSRouter(database: Database) {
         if (!line) {
           throw new HttpError(400, "Sản phẩm không nằm trong đơn hàng.", "VALIDATION_ERROR");
         }
-        const receivedSoFar = Number(line.actual_received_retail_qty || line.expected_retail_qty);
+        const actualQty = line.actual_received_retail_qty == null ? 0 : Number(line.actual_received_retail_qty);
+        const receivedSoFar = actualQty > 0 ? actualQty : Number(line.expected_retail_qty);
         if (item.missing_qty > receivedSoFar) {
           throw new HttpError(
             400,
@@ -586,27 +613,6 @@ export function createMSRouter(database: Database) {
     });
 
     response.status(201).json(created);
-  });
-    const orderId = parse(uuidSchema, request.params.orderId);
-    const body = parse(receiptSchema, request.body);
-    const uniqueIds = new Set(body.items.map((item) => item.product_id));
-    if (uniqueIds.size !== body.items.length) {
-      throw new HttpError(400, "Duplicate receipt lines are not allowed", "VALIDATION_ERROR");
-    }
-    const receipt = await receiveWarehouseOrder(database, {
-      orderId,
-      storeId: request.principal!.storeId!,
-      userId: request.principal!.id,
-      note: body.note,
-      evidenceImageUrl: body.evidence_image_url,
-      items: body.items.map((item) => ({
-        productId: item.product_id,
-        receivedQty: item.received_qty,
-        damagedQty: item.damaged_qty,
-        note: item.note,
-      })),
-    });
-    response.json(receipt);
   });
 
   router.get("/shortage-reports", async (request, response) => {
